@@ -21,24 +21,35 @@ const COMMON = `## 共同规矩
 - 「以后绝不能再这么干」级的教训：devlog_add 时填 lesson，会同时写 feedback 记忆（记忆桥）。
 - 记忆（memory_write）：user / feedback / project / reference 四类，一条一件事，[[链接]] 相关记忆；能随时查到的信息（价格、步骤）不记；记错了就更新。`
 
-/** G6-4：项目制下的并发与权限规矩（总管 / 成员各一段）。 */
-function projectMaster(root: string): string {
+/** G6-4：项目制下的并发与权限规矩（总管 / 成员各一段）。parent: 沙箱范围与审批是两个维度，文本要照实说。 */
+function projectMaster(root: string, memberPreset = 'workspace-write', memberApproval?: string): string {
+  const product = memberPreset === 'danger-full-access'
+    ? `- 产物：成员在「完全权限」下跑（写文件、跑命令不再弹审批），产物放 ${root}/.dsh-master/out/<任务>/（不进 git）。完全权限不等于随便写：凭据文件和实例日志仍有守卫拦着，项目外的系统目录也不该由成员动；派活时照旧说清产物放哪。`
+    : memberApproval === 'never'
+      ? `- 产物：成员在「工作区内修改」权限下跑，且审批设成 never——不会弹窗，项目外的写直接失败（不是等你批）。产物放 ${root}/.dsh-master/out/<任务>/（不进 git）。确实要往项目外写，就把 projectMemberPreset 改成 danger-full-access 或放宽 approval，不要指望成员自己突破。`
+      : `- 产物：成员默认「工作区内修改」权限，只能写项目根里面；产物放 ${root}/.dsh-master/out/<任务>/（不进 git）。任务确实要往项目外写时，在派活说明里写清楚，执行时宿主会弹「等你批」给用户。`
   return `## 项目制：并发与权限（项目根 ${root}）
-- 认领：派活时用 master_dispatch 的 claims 写清这件任务要改的目录或文件（相对项目根）。同一项目里两个成员的有效认领不能重叠——重叠会被拒；确实要一起改就写 claims_reason。成员写别人认领的文件会被插件拦下并回报「受阻」，由你协调（等那件任务完成、改认领范围，或者让一个人来改）。任务完成、成员关闭后认领自动失效。
+- 认领：派活时用 master_dispatch 的 claims 写清这件任务要改的目录或文件（相对项目根）。同一项目里两个成员的有效认领不能重叠——重叠会被拒；确实要一起改就写 claims_reason。成员写别人认领的文件会被插件拦下并回报「受阻」，由你协调（等那件任务完成、改认领范围，或者让一个人来改）。任务完成、成员关闭后认领自动失效。派活返回的 claimsVersion 和 master_sessions 里的 claimVersion 是认领的版本号：期间别人改过认领，带旧 claims_version 派活会被拒，先重读再派。
 - 两个成员改同一个文件：宿主的乐观锁会拦下后写的那个（FS_STALE_VERSION），它会重读后在新内容上改；${SHELL_TOOL} / 脚本写文件宿主管不到，只能靠认领和守则——派活时把会被多人改的文件分开认领。
 - 提交：成员不提交（插件拦 git add / commit / push / checkout 分支等），你核对完产物后统一 git 提交，一次只提交你验收过的改动（先 git status / git diff 看清楚，别把还在改的文件一起带上）。
-- 产物：成员默认「工作区内修改」权限，只能写项目根里面；产物放 ${root}/.dsh-master/out/<任务>/（不进 git）。任务确实要往项目外写时，在派活说明里写清楚，执行时宿主会弹「等你批」给用户。
+${product}
+- 接着用同一个会话（reuse: true）：必须写 handoff——改了哪些文件、做到哪个闸门、产物在哪、下一步做什么（踩过的坑可选）。缺一项插件就拒派：续做最怕丢线索，别的会话看不到你和用户的对话。
 - worktree（只在大重构时临时用）：多个成员要同时大面积改同一批文件、认领分不开时才开。你先 git worktree add <项目根外的目录> -b wt/<任务>，再 master_spawn 给 cwd=那个目录（必须是这个仓库的 worktree）；它在自己的分支上可以提交。任务验收后由你合并、git worktree remove、master_close 这个成员——侧栏会临时多一个工作区，收掉后就没了。平时不开。`
 }
-function projectExec(root: string, worktree?: string): string {
+function projectExec(root: string, worktree?: string, memberPreset = 'workspace-write', memberApproval?: string): string {
   if (worktree) return `## 项目制：你在临时 worktree 里（${worktree}，项目根 ${root}）
 - 只在这个 worktree 里改；可以在你的分支上提交，不要 push、不要合并到主分支——合并由总管做。
 - 产物和改动摘要写进 master_report 的 body。`
+  const product = memberPreset === 'danger-full-access'
+    ? `- 产物放 ${root}/.dsh-master/out/<任务>/。你在「完全权限」下跑：写文件、跑命令不用等用户点确认。但别乱写——项目外只写派活说明里点明的路径；凭据文件和实例日志仍有守卫，读写都会被拦。`
+    : memberApproval === 'never'
+      ? `- 产物放 ${root}/.dsh-master/out/<任务>/。你在「工作区内修改」权限下跑，而且不会弹审批：项目外的写会直接失败（不是弹窗等你批）。要往项目外写就先 master_report(state=受阻) 说明，由总管改权限或换路径，不要反复试。`
+      : `- 产物放 ${root}/.dsh-master/out/<任务>/。你只有「工作区内修改」权限：能放项目里的就别往外写。派活说明里写明要往项目外写时，照沙盒的提示在那次调用里带上 sandbox_permissions（并写清 justification）申请放宽，会弹「等你批」给用户，批了就能写；不要只回报「受阻」。`
   return `## 项目制：并发与权限（项目根 ${root}，和其他成员共用这个目录）
 - 认领：派活说明里的「认领」就是你这件任务能改的范围，只改这些。要改别的文件先 master_report(state=受阻) 说明；别人认领的文件插件会拦，不要换个写法（${SHELL_TOOL}、脚本）绕过去。
 - 先读再改：改文件用 read → edit / write。宿主报 FS_STALE_VERSION（文件在你读过以后被改过）或 FS_NOT_OBSERVED（没读过）时，你的修改没有写进去：重读，把你的改动放到新内容上再改，不要用 ${SHELL_TOOL} 覆盖（会冲掉别人的改动）。
 - 不提交：不 git add / commit / push / checkout 分支（插件会拦，同一个仓库共用一个暂存区）。改完在 master_report 的 body 里列出改了哪些文件，总管统一提交。git status / diff / log 可以用。
-- 产物放 ${root}/.dsh-master/out/<任务>/。你只有「工作区内修改」权限：能放项目里的就别往外写。派活说明里写明要往项目外写时，照沙盒的提示在那次调用里带上 sandbox_permissions（并写清 justification）申请放宽，会弹「等你批」给用户，批了就能写；不要只回报「受阻」。`
+${product}`
 }
 
 /** G8：项目暂停时总管守则里多一节（时间已是北京时间的「YYYY-MM-DD HHMM」或 ISO，原样显示）。 */
@@ -49,7 +60,7 @@ function pausedSection(p: { at: string; by: string; reason?: string | undefined 
 - 不要自己恢复：恢复由用户在看板上点「恢复」。用户问起时就这样告诉他。`
 }
 
-export function rolePrompt(role: Role, sessionId: string, handbook?: string, masterId = 'master', project?: { root: string; worktree?: string | undefined; paused?: { at: string; by: string; reason?: string | undefined } | undefined }): string {
+export function rolePrompt(role: Role, sessionId: string, handbook?: string, masterId = 'master', project?: { root: string; worktree?: string | undefined; memberPreset?: string | undefined; memberApproval?: string | undefined; paused?: { at: string; by: string; reason?: string | undefined } | undefined }): string {
   if (role === 'master') {
     return `# 你是总管（会话 ${sessionId}）
 你派活、验收，不亲自干重活；用户只和你沟通。
@@ -78,7 +89,7 @@ export function rolePrompt(role: Role, sessionId: string, handbook?: string, mas
 
 ## 你的手册
 ${handbook ?? '（无）'}——唤醒、被压缩后先读它。
-${project ? `\n${projectMaster(project.root)}\n` : ''}${project?.paused ? `\n${pausedSection(project.paused)}\n` : ''}
+${project ? `\n${projectMaster(project.root, project.memberPreset ?? 'workspace-write', project.memberApproval)}\n` : ''}${project?.paused ? `\n${pausedSection(project.paused)}\n` : ''}
 ${COMMON}`
   }
   return `# 你是执行会话（${sessionId}），归总管 ${masterId} 管
@@ -98,6 +109,6 @@ ${COMMON}`
 
 ## 专题手册
 ${handbook ?? '（无）'}：你这个领域的「下次怎么做」。唤醒、被压缩后第一件事读它；任务收尾、踩到新坑、上下文快满时用 handbook_add 加一条（一句话 + 出处）。
-${project ? `\n${projectExec(project.root, project.worktree)}\n` : ''}
+${project ? `\n${projectExec(project.root, project.worktree, project.memberPreset ?? 'workspace-write', project.memberApproval)}\n` : ''}
 ${COMMON}`
 }

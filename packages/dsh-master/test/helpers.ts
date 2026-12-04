@@ -50,12 +50,22 @@ export class FakeSessionPort implements SessionPort {
   current = new Map<string, AllowedRoute>()
   /** 调用顺序（核「先设预设再选模型」之类）。 */
   calls: string[] = []
-  async ensureSession(input: { id: string; model?: AllowedRoute | undefined }): Promise<void> {
+  /** ensureSession 收到的权限预设 / 审批行为；applyPreset 的调用记录。 */
+  presetOf = new Map<string, string | undefined>()
+  approvalOf = new Map<string, string | undefined>()
+  applied: Array<{ id: string; preset: string; approval?: string | undefined }> = []
+  async ensureSession(input: { id: string; preset?: string | undefined; approval?: string | undefined; model?: AllowedRoute | undefined }): Promise<void> {
     this.ensured.push(input.id)
     this.chosen.set(input.id, input.model)
+    this.presetOf.set(input.id, input.preset)
+    this.approvalOf.set(input.id, input.approval)
     this.calls.push(`ensure:${input.id}`)
     if (input.model) { if (!this.supported) throw new Error('agent.model 不存在'); this.current.set(input.id, input.model) }
     if (!this.live.has(input.id)) this.live.set(input.id, 'idle')
+  }
+  async applyPreset(id: string, preset: string, approval?: string | undefined): Promise<void> {
+    this.applied.push({ id, preset, approval })
+    this.calls.push(`preset:${id}:${preset}/${approval ?? '-'}`)
   }
   async allowedModels(): Promise<AllowedModels> { return { source: this.models.length ? this.modelSource : 'none', models: this.models } }
   async modelSupported(_probe: string): Promise<boolean> { return this.supported }

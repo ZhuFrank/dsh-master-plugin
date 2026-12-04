@@ -43,7 +43,7 @@ import { ProjectRegistry, projectPaths, memberPrefixOf, projectDotDir, findProje
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export const name = 'dsh-master'
-export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'tools', 'webServer', 'connection', 'permissionPresets', 'systemPrompt']
+export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'tools', 'webServer', 'connection', 'permissionPresets', 'approval', 'systemPrompt']
 
 export interface Config {
   /** G11-1 消息直送（默认开）：用户在成员会话里直接说话不叫醒总管、看板「回答等你定」直投负责成员、巡检报要紧的直接对话。false ⇒ 旧行为。 */
@@ -59,8 +59,12 @@ export interface Config {
   credentialPaths?: string[]
   /** G7 ④：项目总管的权限预设。默认 danger-full-access（完全权限，Frank 11-07 #427 定）；写 workspace-write 就收窄成「工作区内修改」。 */
   projectMasterPreset?: string
+  /** 总管的审批行为（ask / never），和 preset 是两个维度。不写就不动宿主的审批策略。 */
+  projectMasterApproval?: 'ask' | 'never'
   /** G6-4：项目成员的权限预设（默认 workspace-write：只写项目根，往外写弹等你批）。 */
   projectMemberPreset?: string
+  /** 成员的审批行为（ask / never）。和 workspace-write 一起用 never = 「沙箱受限但不打扰」：越界的写直接失败，不弹窗。 */
+  projectMemberApproval?: 'ask' | 'never'
   /** 所有新建会话用的模型（旧配置）。0.2.5 起只改那个会话，不再顺带改你的全局默认模型（DSH 0.2.1 上照旧会改）。 */
   sessionModel?: { provider: string; model: string }
   /** G20：总管能给成员挑的模型。写了就只用它；不写就用 DSH「设置 → 子智能体 → 模型选择」里勾的。note 给总管看（比如「贵，只给验收用」）。 */
@@ -204,7 +208,7 @@ export function apply(ctx: any, config: Config = {}): void {
     const delivery = new Delivery(store, ports, systemClock, deliveryOpts)
     const u = { key, project, store, mem, delivery, backupDir, pushed: new Map<string, Set<string>>(), filePush: new FilePushGate(file => mem.relatedForFiles([file])) } as Unit
     u.core = new Core(store, delivery, ports, systemClock, { idleGraceMs: config.idleGraceMs ?? 120_000, mem, heavy, directToMember: config.directToMember !== false,
-      ...(project ? { masterId: project.master, memberPrefix: memberPrefixOf(project), projectRoot: project.root, memberPreset: config.projectMemberPreset ?? 'workspace-write', masterPreset: masterPresetOf(config) } : {}),
+      ...(project ? { masterId: project.master, memberPrefix: memberPrefixOf(project), projectRoot: project.root, memberPreset: config.projectMemberPreset ?? 'workspace-write', memberApproval: config.projectMemberApproval, masterPreset: masterPresetOf(config), masterApproval: config.projectMasterApproval } : {}),
       // G14 ⑧：master_patrol 还返回最近 7 天哪类发现叫醒最多、白叫的占多少
       patrol: async () => ({ findings: u.patrol.findings(), wakeStats: u.core.wakeStats() }), tag: (caller, a) => u.attrib.tag(caller, a),
       doctor: () => ({ problems: doctor(store, mem, { now: systemClock(), backupDir }) }),
@@ -274,7 +278,7 @@ export function apply(ctx: any, config: Config = {}): void {
         // 有上次成功的就用上次的并写明可能过期；从没成功过就给最小守则，让它先别动任务、告诉用户
         try {
           const row = u.store.getSession(agent.id)
-          lastGood = [rolePrompt(role, agent.id, u.mem.docs.abs(u.core.handbookFile(agent.id, row?.handbook)), u.core.masterId, u.project ? { root: u.project.root, worktree: u.store.getMeta(`worktree:${agent.id}`), paused: role === 'master' ? pausedView(u) : undefined } : undefined), u.mem.residentSummary(), u.core.aliasTable()].filter(Boolean).join('\n\n') // G14 审稿 SHOULD 7 ⑩：叫法对照表
+          lastGood = [rolePrompt(role, agent.id, u.mem.docs.abs(u.core.handbookFile(agent.id, row?.handbook)), u.core.masterId, u.project ? { root: u.project.root, worktree: u.store.getMeta(`worktree:${agent.id}`), memberPreset: config.projectMemberPreset ?? 'workspace-write', memberApproval: config.projectMemberApproval, paused: role === 'master' ? pausedView(u) : undefined } : undefined), u.mem.residentSummary(), u.core.aliasTable()].filter(Boolean).join('\n\n') // G14 审稿 SHOULD 7 ⑩：叫法对照表
           lastErr = ''
           return lastGood
         } catch (e) {

@@ -5,7 +5,7 @@
 import fs from 'node:fs'
 import type { DeliveryPort, DeliverInput } from './delivery.ts'
 import { SOURCE_KIND } from './delivery.ts'
-import type { SessionPort, LiveStatus, AllowedRoute, ModelChoice, AllowedModels, CatalogModel } from './core.ts'
+import type { SessionPort, LiveStatus, AllowedRoute, ModelChoice, AllowedModels, CatalogModel, ApprovalPolicy } from './core.ts'
 import type { PanelPort, ContentPart, TurnText } from './panel-service.ts'
 import type { Role } from './store.ts'
 
@@ -96,7 +96,7 @@ export class DshPorts implements DeliveryPort, SessionPort, PanelPort {
     return 'delivered'
   }
 
-  async ensureSession(input: { id: string; cwd: string; title: string; role: Role; preset?: string | undefined; model?: AllowedRoute | undefined }): Promise<void> {
+  async ensureSession(input: { id: string; cwd: string; title: string; role: Role; preset?: string | undefined; model?: AllowedRoute | undefined; approval?: ApprovalPolicy | undefined }): Promise<void> {
     let r = await this.ctx.sessionController.resolveAgent(input.id)
     if ('error' in r) {
       if (r.error?.code !== 'session/not-found') throw new Error(`resolveAgent(${input.id}): ${r.error?.code}`)
@@ -105,19 +105,34 @@ export class DshPorts implements DeliveryPort, SessionPort, PanelPort {
       r = await this.ctx.sessionController.resolveAgent(input.id)
       if ('error' in r) throw new Error(`创建后仍找不到会话 ${input.id}: ${r.error?.code}`)
       await this.ctx.sessionController.rename({ sessionId: input.id, title: input.title })
-      // 先设权限预设（下面选模型出错也不能让成员没了预设，G19-2 必改 2）
-      this.ctx.permissionPresets?.set(r.agent.session, input.preset ?? this.opts.permissionPreset)
+      // 先设权限（预设 + 审批），下面选模型出错也不能让成员没了权限，G19-2 必改 2
+      this.applyPermission(r.agent, input.preset ?? this.opts.permissionPreset, input.approval)
       // 插件配置的 sessionModel（旧配置，所有新会话一个模型）：0.2.2 起走 agent.model.select，不改用户的全局默认；
       // 0.2.1 没有 agent.model，只能照旧用 selectModel（会顺带改默认，README 已知问题写明）
       if (this.opts.sessionModel && !input.model) {
         if (typeof r.agent.model?.select === 'function') { r.agent.model.select({ ...this.opts.sessionModel }); await this.ctx.sessionPersistence?.flush?.() }
         else await this.ctx.sessionController.selectModel({ sessionId: input.id, ...this.opts.sessionModel })
       }
-    } else this.ctx.permissionPresets?.set(r.agent.session, input.preset ?? this.opts.permissionPreset)
+    } else this.applyPermission(r.agent, input.preset ?? this.opts.permissionPreset, input.approval)
     // 成员的模型（总管挑的）：调用方（core）已经先核过宿主支持、路由在目录里。
     // 用 agent.model.select 而不是 sessionController.selectModel：后者还会把选择存成
     // 全局默认模型（agentDefaultModel.saveSelection），每派一个成员就会改掉用户的默认（G19-2 实测）。
     if (input.model) await this.selectOn(r.agent, input.model)
+  }
+
+  /**
+   * 权限是两个维度：沙箱范围（预设）+ 审批行为（ask / never）。
+   * 顺序有讲究：permissionPresets.set 会把沙箱和审批一起写回去，所以审批必须后设，否则被覆盖成预设里的 ask。
+   */
+  private applyPermission(agent: Agent, preset: string, approval?: ApprovalPolicy): void {
+    this.ctx.permissionPresets?.set(agent.session, preset)
+    if (approval && typeof this.ctx.approval?.setPolicy === 'function') this.ctx.approval.setPolicy(agent, approval)
+  }
+
+  /** 把已经存在的会话切到配置里的权限（成员每次开跑时落一次，改配置不用重建会话）。 */
+  async applyPreset(id: string, preset: string, approval?: ApprovalPolicy): Promise<void> {
+    const agent = await this.resolve(id)
+    this.applyPermission(agent, preset, approval)
   }
 
   private async selectOn(agent: Agent, route: AllowedRoute): Promise<void> {

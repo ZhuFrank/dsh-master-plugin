@@ -8,7 +8,7 @@
 import path from 'node:path'
 import { SHELL_TOOL } from './platform.ts'
 
-export interface Claim { task: string; owner: string; paths: string[]; at: string; reason?: string | undefined }
+export interface Claim { task: string; owner: string; paths: string[]; at: string; /** 认领版本号：每次写认领 +1，派活时可带 claims_version 比对 */ version?: number | undefined; reason?: string | undefined }
 
 export function under(file: string, dir: string): boolean {
   const rel = path.relative(dir, file)

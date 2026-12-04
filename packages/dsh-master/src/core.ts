@@ -58,6 +58,8 @@ export const REPORT_BODY_MAX = 1500
 const clipBody = (body: string) => body.length > REPORT_BODY_MAX ? `${body.slice(0, REPORT_BODY_MAX)}…\n（正文 ${body.length} 字，这里截断到前 ${REPORT_BODY_MAX} 字；全文在看板这件任务的时间线和任务书「执行回报」里）` : body
 
 export type LiveStatus = 'running' | 'idle' | 'cold'
+/** 审批行为：宿主 ctx.approval 的取值。never = 不弹审批，越界的写直接失败（沙箱范围由 preset 管，两个维度各管各的）。 */
+export type ApprovalPolicy = 'ask' | 'never'
 /** 一条被授权的模型路由（宿主设置里勾选的）。 */
 export interface AllowedRoute { provider: string; model: string }
 /** 授权路由 + 宿主目录里的显示名 + 配置里的备注 + 现在能不能用（给总管挑模型时看）。只放有值的字段。 */
@@ -68,8 +70,10 @@ export interface AllowedModels { source: 'config' | 'host' | 'none'; models: Mod
 export interface CatalogModel extends AllowedRoute { name?: string; providerName?: string }
 export const routeKey = (r: AllowedRoute) => `${r.provider}/${r.model}`
 export interface SessionPort {
-  /** preset：权限预设（G6-4 项目成员默认「工作区内修改」）；不给就用插件配置的默认值。 */
-  ensureSession(input: { id: string; cwd: string; title: string; role: Role; preset?: string | undefined; model?: AllowedRoute | undefined }): Promise<void>
+  /** preset：权限预设（G6-4 项目成员默认「工作区内修改」）；不给就用插件配置的默认值。approval：审批行为（ask / never），预设之后再落。 */
+  ensureSession(input: { id: string; cwd: string; title: string; role: Role; preset?: string | undefined; model?: AllowedRoute | undefined; approval?: ApprovalPolicy | undefined }): Promise<void>
+  /** 把已经存在的会话切到某个权限（改了配置不用重建会话）。宿主没这个能力就跳过。 */
+  applyPreset?(id: string, preset: string, approval?: ApprovalPolicy | undefined): Promise<void>
   /** 总管能挑的模型（插件配置 memberModels.allowed 优先，其次宿主「子智能体 → 模型选择」）。 */
   allowedModels(): Promise<AllowedModels>
   /** 宿主能不能只给一个会话选模型、不改全局默认（DSH 0.2.2 起）。probe：拿哪个已有会话来看。 */
@@ -88,6 +92,25 @@ export interface JsonSchema { type: 'object'; properties: Record<string, unknown
 export interface ToolSpec { name: string; description: string; parameters: JsonSchema; run(args: unknown, caller: string): Promise<unknown> }
 
 export class ToolInputError extends Error {}
+
+/** 交接合约：接着用同一个会话做下一件事时必须写全，缺一项就不派——续做最怕丢线索。 */
+export interface Handoff { files: string; reached: string; output: string; next: string; pitfalls?: string | undefined }
+
+/** 读 master_dispatch 的 handoff：四个必填字段缺一个就报错（告诉总管缺的是哪个）。 */
+export function readHandoff(raw: unknown): Handoff | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new ToolInputError('handoff 要写成对象：{files, reached, output, next, pitfalls?}')
+  const h = raw as Record<string, unknown>
+  const need = [['files', '改了哪些文件'], ['reached', '做到哪（哪个闸门 / 哪一步）'], ['output', '产物在哪'], ['next', '下一步做什么']] as const
+  const out: Record<string, string> = {}
+  for (const [k, label] of need) {
+    const v = h[k]
+    if (typeof v !== 'string' || !v.trim()) throw new ToolInputError(`handoff.${k} 要写（${label}）——接着旧会话做，交接缺了就会丢线索，插件不派。`)
+    out[k] = v.trim()
+  }
+  const p = typeof h.pitfalls === 'string' && h.pitfalls.trim() ? h.pitfalls.trim() : undefined
+  return { files: out.files!, reached: out.reached!, output: out.output!, next: out.next!, ...(p ? { pitfalls: p } : {}) }
+}
 
 export interface HeavyRunner {
   submit(input: { session: string; label: string; command: string; cwd: string; minFreeGb: number }): Promise<unknown>
@@ -113,8 +136,12 @@ export interface CoreOptions {
   projectRoot?: string
   /** G7 ④：项目总管的权限预设（入口按配置 projectMasterPreset 传，默认完全权限）。不设 ⇒ 用插件的 permissionPreset（旧单元）。 */
   masterPreset?: string | undefined
+  /** 审批行为（ask / never），与 preset 是两个维度。不设就不动宿主的审批策略。 */
+  masterApproval?: ApprovalPolicy | undefined
   /** G6-4：项目成员的权限预设（默认 workspace-write，产物放 <根>/.dsh-master/out/，往外写会弹等你批）。 */
   memberPreset?: string
+  /** 成员的审批行为（ask / never）。never = 不弹窗；配合 workspace-write 就是「安静但受限」。 */
+  memberApproval?: ApprovalPolicy | undefined
   timer?: (fn: () => void, ms: number) => () => void
   /** 记忆层（devlog / 决策 / 记忆 / 受管文件）。不给就没有记忆、任务书、手册工具（G2 单测用）。 */
   mem?: MemoryLayer
@@ -207,7 +234,7 @@ export class Core {
       this.store.upsertSession({ id: this.masterId, role: 'master', title: '总管', cwd, handbook: null, created_at: bjtIso(now) })
       this.store.addEvent({ at: bjtIso(now), session: this.masterId, type: 'session/registered', data: { role: 'master', cwd } })
     }
-    await this.port.ensureSession({ id: this.masterId, cwd: this.store.getSession(this.masterId)!.cwd, title: '总管', role: 'master', preset: this.opts.masterPreset })
+    await this.port.ensureSession({ id: this.masterId, cwd: this.store.getSession(this.masterId)!.cwd, title: '总管', role: 'master', preset: this.opts.masterPreset, approval: this.opts.masterApproval })
     this.ensureHandbook(this.masterId)
   }
 
@@ -267,18 +294,23 @@ export class Core {
       { name: 'master_set_model', description: '给已有成员换模型（只能挑授权清单里的，只改这个成员，不动用户的全局默认）。成员正在跑时下一步就换，这一轮剩下的步骤也用新模型，提示缓存会掉 ⇒ 尽量在它空闲时换；换活换模型更好的做法是新建一个指定模型的成员。',
         parameters: schema({ name: S('执行会话 ID 或名字'), model: S('授权清单里的 provider/model，或清单里只出现一次的模型名') }, ['name', 'model']),
         run: (a, caller) => this.setModel(obj(a), caller) },
-      { name: 'master_dispatch', description: '给执行会话派一件任务（轻任务 L<月日>-<序号> 或重任务 T<三位数>）。重任务必须给闸门、预计耗时、产物目录、续跑方式。同样的派活重复调用不会重复投递。',
+      { name: 'master_dispatch', description: '给执行会话派一件任务（轻任务 L<月日>-<序号> 或重任务 T<三位数>）。重任务必须给闸门、预计耗时、产物目录、续跑方式。同样的派活重复调用不会重复投递。接着用同一个会话做（reuse: true）时必须带 handoff，缺一项就拒派。',
         parameters: schema({ task: S('任务 ID：T005 或 L1103-1'), kind: S('light 或 heavy', { enum: ['light', 'heavy'] }), title: S('一句话标题'), to: S('执行会话 ID 或名字'), gate: S('重任务当前闸门，如 G1'), text: S('派活说明（要自足，执行会话看不到你和用户的对话）'),
+          reuse: { type: 'boolean', description: '确实要沿用同一个会话接着做（而不是新开一个）。用了就必须带 handoff' },
+          handoff: { type: 'object', description: '交接合约：reuse: true 时必填（四个字段缺一个就拒绝派活）。上一轮改了哪些文件、做到哪、产物在哪、下一步做什么',
+            properties: { files: S('改了哪些文件（相对项目根）'), reached: S('做到哪：哪个闸门 / 哪一步'), output: S('产物在哪'), next: S('下一步做什么'), pitfalls: S('踩过的坑 / 要注意的（可选）') },
+            required: ['files', 'reached', 'output', 'next'], additionalProperties: false },
           expected: S('重任务：预计耗时'), output: S('重任务：产物目录'), resume: S('重任务：续跑方式（断了从哪接着做）'),
           ...(this.opts.projectRoot ? {
+            claims_version: { type: 'number', description: '上次看到的认领版本号（上一次派活返回的 claimsVersion，或 master_sessions 里的 claimVersion）。期间别人改过认领就拒绝，让你先重读再派' },
             claims: { type: 'array', items: { type: 'string' }, description: `认领：这件任务要改的目录或文件（相对项目根 ${this.opts.projectRoot} 或绝对路径）。别的成员写这些路径会被拦；和别的成员的有效认领重叠会被拒。再派同一任务的下一个闸门时不写就沿用上次的` },
             claims_reason: S('确实要和别人的认领重叠时写理由（会记进两边的时间线）') } : {}) }, ['task', 'kind', 'title', 'to', 'text']),
         run: (a, caller) => this.dispatch(obj(a), caller) },
       { name: 'master_send', description: '给执行会话发一条普通消息（不是派活）。同样内容重复发会被去重。',
         parameters: schema({ to: S('执行会话 ID 或名字'), text: S('消息正文'), task: S('相关任务 ID（可选）') }, ['to', 'text']),
         run: (a, caller) => this.send(obj(a), caller) },
-      { name: 'master_sessions', description: '列出花名册：每个执行会话的状态（running/idle/cold）、在途任务。',
-        parameters: schema({}, []), run: async () => ({ sessions: this.sessions() }) },
+      { name: 'master_sessions', description: '列出花名册：每个执行会话的状态（running/idle/cold）、在途任务；带上认领版本号 claimVersion（派活时可用 claims_version 比对）。',
+        parameters: schema({}, []), run: async () => ({ sessions: this.sessions(), claimVersion: this.claimVersion() }) },
       { name: 'master_close', description: '把执行会话从花名册关闭（之后不能再给它派活）。',
         parameters: schema({ name: S('执行会话 ID 或名字') }, ['name']), run: (a, caller) => this.close(obj(a), caller) },
       { name: 'master_review', description: '验收：通过或打回一个闸门 / 任务，结果会发给负责的执行会话。final=true 表示整个任务完成。轻任务也要用它记一笔（回报「完成」时已结案，验收通过保持完成、打回会重新打开）。',
@@ -352,6 +384,8 @@ export class Core {
     const v = this.store.getMeta(`claims:${task}`); if (!v) return undefined
     try { return JSON.parse(v) as Claim } catch { return undefined }
   }
+  /** 认领版本号：每次写认领 +1；派活带 claims_version 时比对，对不上就要求先重读。 */
+  claimVersion(): number { return Number(this.store.getMeta('claims-version') || 0) }
   /** G6-4：有效认领 = 任务没完成 / 取消、负责的成员还在花名册里没关闭。 */
   activeClaims(): Claim[] {
     const out: Claim[] = []
@@ -408,7 +442,8 @@ export class Core {
     if (wt) this.store.setMeta(`worktree:${id}`, wt)
     this.store.addEvent({ at: bjtIso(now), session: id, type: existed ? 'session/reopened' : 'session/spawned', data: { by: caller, cwd, title } })
     const before = model ? this.port.currentModel(id) : undefined
-    await this.port.ensureSession({ id, cwd, title, role: 'exec', preset: root ? (this.opts.memberPreset ?? 'workspace-write') : undefined, model })
+    await this.port.ensureSession({ id, cwd, title, role: 'exec', preset: root ? (this.opts.memberPreset ?? 'workspace-write') : undefined, approval: root ? this.opts.memberApproval : undefined, model })
+    if (root) this.store.setMeta(`perm:${id}`, `${this.opts.memberPreset ?? 'workspace-write'}/${this.opts.memberApproval ?? '-'}`)
     if (model) this.recordModel(id, model, caller, before, 'spawn')
     this.ensureHandbook(id)
     return { id, status: this.port.status(id), existed: Boolean(existed), ...(model ? { model } : {}), ...(wt ? { worktree: wt } : {}), ...(this.opts.mem ? { handbook: this.opts.mem.docs.abs(this.handbookFile(id, handbook)) } : {}) }
@@ -496,6 +531,7 @@ export class Core {
     if ((kind === 'heavy') !== task.startsWith('T')) throw new ToolInputError('重任务用 T 编号，轻任务用 L 编号')
     const title = str(a, 'title', { required: true, max: 120 })!
     const to = this.activeExec(str(a, 'to', { required: true })!)
+    const reuse = a.reuse === true
     const text = str(a, 'text', { required: true })!
     const gate = normGate(str(a, 'gate', { max: 40 })) ?? null
     const meta: Record<string, string> = {}
@@ -520,6 +556,9 @@ export class Core {
     const cur = this.store.getTask(task)
     if (cur && cur.owner !== to) throw new ToolInputError(`${task} 由 ${cur.owner} 负责，不能改派给 ${to}（G2 不支持改派）`)
     if (cur && cur.state === '完成') throw new ToolInputError(`${task} 已完成`)
+    // 交接合约：接着用同一个会话做就必须写全（放在任务状态检查之后，「已完成」这类更直接的错先报）
+    const handoff = readHandoff(a.handoff)
+    if (reuse && !handoff) throw new ToolInputError('reuse: true 必须带 handoff（交接合约）：files（改了哪些文件）、reached（做到哪）、output（产物在哪）、next（下一步做什么）都要写。缺了不派——接着做最怕丢线索。')
     // G6-4 软认领
     const root = this.opts.projectRoot
     let claims: string[] | undefined; let overlap: ReturnType<typeof conflictsWith> = []
@@ -534,7 +573,10 @@ export class Core {
     if (prevClaim && !claims) meta['认领'] = prevClaim.paths.map(p => rel(root!, p)).join('、')
     if (claims?.length) meta['认领'] = claims.map(p => rel(root!, p)).join('、') + '（只改这些；要改别的先回报。别的成员认领的文件插件会拦）'
     const metaLines = Object.entries(meta).map(([k, v]) => `- ${k}：${v}`).join('\n')
-    const body = `派活：${task}（${kind === 'heavy' ? '重任务' : '轻任务'}${gate ? ` · 闸门 ${gate}` : ''}）${title}\n${metaLines ? metaLines + '\n' : ''}\n${text}\n\n` +
+    const handoffBlock = handoff
+      ? `\n交接（上一个会话交过来的，先看这个再动手）：\n- 改了哪些文件：${handoff.files}\n- 做到哪：${handoff.reached}\n- 产物：${handoff.output}\n- 下一步：${handoff.next}${handoff.pitfalls ? `\n- 坑：${handoff.pitfalls}` : ''}\n`
+      : ''
+    const body = `派活：${task}（${kind === 'heavy' ? '重任务' : '轻任务'}${gate ? ` · 闸门 ${gate}` : ''}）${title}\n${metaLines ? metaLines + '\n' : ''}${handoffBlock}\n${text}\n\n` +
       (kind === 'heavy' ? `到闸门用 master_report(state=就绪) 回报并停下等验收。` : `做完用 master_report(state=完成) 回报一次。`)
     const key = `dispatch:${task}:${gate ?? '-'}:${hash(text)}`
     const result = this.store.tx(() => {
@@ -545,13 +587,23 @@ export class Core {
         this.store.addEvent({ at, task, session: to, type: 'task/dispatched', data: { by: caller, kind, gate, key, ...(claims ? { claims: claims.map(p => rel(root!, p)) } : {}) } })
       }
       if (claims) {
-        this.store.setMeta(`claims:${task}`, JSON.stringify({ task, owner: to, paths: claims, at, ...(overlap.length ? { reason: claimsReason } : {}) } satisfies Claim))
+        // 认领的 CAS：版本号对得上才写（两次读之间版本变了 ⇒ 别人刚改过认领，重读再派）。
+        const expected = a.claims_version === undefined ? undefined : Number(a.claims_version)
+        const curVer = this.claimVersion()
+        if (expected !== undefined && expected !== curVer)
+          throw new ToolInputError(`认领版本变了（你派活时看到的是 ${expected}，现在是 ${curVer}）：期间别人改过认领。先看清现在的认领（master_sessions / 看板），再重派。`)
+        const late = conflictsWith(claims, to, task, this.activeClaims().filter(c => c.task !== task))
+        if (late.length && !claimsReason)
+          throw new ToolInputError(`认领冲突（派活期间别人刚认领了）：${late.map(o => `${rel(root!, o.path)} 撞上 ${o.claim.task}（${o.claim.owner}）认领的 ${rel(root!, o.other)}`).join('；')}。换范围，或者写 claims_reason 明确要一起改。`)
+        this.store.setMeta(`claims:${task}`, JSON.stringify({ task, owner: to, paths: claims, at, version: curVer + 1, ...(overlap.length ? { reason: claimsReason } : {}) } satisfies Claim))
+        this.store.setMeta('claims-version', String(curVer + 1))
         for (const o of overlap) for (const t of new Set([task, o.claim.task])) this.store.addEvent({ at, task: t, session: to, type: 'claims/overlap', data: { by: caller, task, with: o.claim.task, path: rel(root!, o.path), other: rel(root!, o.other), reason: claimsReason } })
       }
+      if (handoff) this.store.addEvent({ at, task, session: to, type: 'task/handoff', data: handoff })
       return r
     })
     this.renderBoard()
-    return { task, to, ...result }
+    return { task, to, ...result, ...(claims ? { claimsVersion: this.claimVersion() } : {}) }
   }
 
   async send(a: Record<string, unknown>, caller: string) {
@@ -900,6 +952,16 @@ export class Core {
       if (role === 'exec' && now - u >= 0 && now - u <= USER_TURN_WINDOW_MS) this.store.setMeta(`userturn:${sessionId}`, String(now))
       // 一条用户消息只认领一轮：开始跑了就用掉（g2-flow 回归：用户说完、10 秒内派活开的一轮被误当成用户开的，空闲提醒没了）
       if (role === 'exec') this.store.setMeta(`usermsg:${sessionId}`, '')
+      // 权限（沙箱范围 + 审批）改了不用重建会话：成员每次开跑时对一下，不一致就重新落一次
+      if (role === 'exec' && this.opts.projectRoot) {
+        const preset = this.opts.memberPreset ?? 'workspace-write'
+        const want = `${preset}/${this.opts.memberApproval ?? '-'}`
+        if (this.store.getMeta(`perm:${sessionId}`) !== want) {
+          this.store.setMeta(`perm:${sessionId}`, want)
+          const p = this.port.applyPreset?.(sessionId, preset, this.opts.memberApproval)
+          if (p) void p.catch(() => { /* 宿主没这个能力就跳过 */ })
+        }
+      }
       if (role === 'master') this.store.setMeta(`turntools:${sessionId}`, '[]')
       return
     }
