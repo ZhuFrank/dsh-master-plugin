@@ -36,6 +36,16 @@ describe('G20 看板 · 换模型', () => {
     expect(v.supported).toBe(true)
     expect(v.source).toBe('host')
     expect(v.models.map(m => [m.key, m.allowed])).toEqual([['other/mock-2', true], ['mock/mock-1', false], ['mock/mock-2', false]])
+    // G23：「会话与模型」页顶部那行要列出总管能挑的（连同不在目录里的），不只是下拉里的标记
+    expect(v.allowed.map(m => `${m.provider}/${m.model}`)).toEqual(['other/mock-2'])
+  })
+
+  it('G23 下拉数据：没授权 ⇒ source=none、allowed 空（看板据此显示怎么开）', async () => {
+    const s = await setup()
+    s.sport.models = []
+    const v = await s.panel.modelsView()
+    expect(v).toMatchObject({ supported: true, source: 'none', allowed: [] })
+    expect(v.models.length).toBeGreaterThan(0)
   })
 
   it('下拉数据：DSH 0.2.1 ⇒ supported=false；目录读不到 ⇒ 带 error、不抛', async () => {

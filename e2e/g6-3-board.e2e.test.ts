@@ -122,7 +122,7 @@ it('G6-3：看板按项目、G / Q 标签和卡片、@ 菜单、会话视图、�
   // ── 会话视图：汇总、负责什么、状态、未结任务可点、最近回报（时间 + 状态）、工作区 ──
   await p.ev(`${board}?.querySelector('.dshm-link')?.click()`) // ← 任务列表
   await p.waitFor('回到列表', `!!${board}.querySelector('[data-testid=dshm-board-tools]')`, 5000)
-  await p.ev(`[...${board}.querySelectorAll('[data-testid=dshm-board-tools] button')].find(b=>/^会话（\\d+）$/.test(b.textContent.trim())).click()`)
+  await p.ev(`[...${board}.querySelectorAll('[data-testid=dshm-board-tools] button')].find(b=>/^会话与模型（\\d+）$/.test(b.textContent.trim())).click()`)
   await p.waitFor('会话视图', `!!${board}.querySelector('[data-session="alpha.x"]')`, 5000)
   const row = `${board}.querySelector('[data-session="alpha.x"]')`
   expect(await p.ev<string>(`${board}.querySelector('[data-testid=dshm-sessions-summary]').innerText`)).toMatch(/管辖的会话：1 个 · 总管 .* · 状态取自宿主.*未入编 1/)
@@ -189,9 +189,11 @@ it('G6-3：看板按项目、G / Q 标签和卡片、@ 菜单、会话视图、�
   await p.shot(path.join(OUT, '390-gate-card.png'))
   await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
   await p.ev(`${board}?.querySelector('.dshm-link')?.click()`); await sleep(500)
-  await p.ev(`[...${board}.querySelectorAll('[data-testid=dshm-board-tools] button')].find(b=>/^会话（\\d+）$/.test(b.textContent.trim())).click()`)
+  await p.ev(`[...${board}.querySelectorAll('[data-testid=dshm-board-tools] button')].find(b=>/^会话与模型（\\d+）$/.test(b.textContent.trim())).click()`)
   await p.waitFor('手机会话视图', `!!${board}.querySelector('[data-session="alpha.x"]')`, 5000)
   expect(await p.ev(`!!${board}.querySelector('[data-testid=dshm-unenrolled] [data-unenrolled="a-plain"]')`)).toBe(true)
+  // G23：「会话与模型」页的用量行、项目合计、模型提示是异步拉的（30 秒一轮，打开时先拉一次）。先等它们到了再滚，否则滚完内容才插进来，按钮被挤出屏幕
+  await p.waitFor('用量行到了', `!!${board}.querySelector('[data-usage]')`, 15_000); await sleep(500)
   await p.ev(`${board}.querySelector('[data-testid=dshm-unenrolled]').scrollIntoView({block:'end'})`); await sleep(300)
   expect(await p.ev(`(()=>{const r=${board}.querySelector('[data-unenrolled="a-plain"] button').getBoundingClientRect();return r.right<=innerWidth&&r.bottom<=innerHeight&&r.top>=0})()`)).toBe(true)
   await p.shot(path.join(OUT, '390-sessions-view.png'))

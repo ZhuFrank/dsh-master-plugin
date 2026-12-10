@@ -9,6 +9,8 @@
 import * as React from 'react'
 import { findPaths } from '../paths.ts'
 import { NEEDS_YOU, needsYou, stateLabel, listGroups, orphanAsks, matchTasks, filterOptions } from '../board-groups.ts'
+import { HOST_MODEL_SELECTION_PATH } from '../model-hints.ts'
+import { money, tokens, usageText } from '../cost.ts'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const h = React.createElement
@@ -293,6 +295,7 @@ const CSS = `
 .dshm-btn{flex:none;font:inherit;font-size:12px;padding:3px 9px;min-height:28px;border:1px solid var(--dshm-line);border-radius:6px;background:transparent;color:inherit;cursor:pointer;white-space:nowrap}
 .dshm-btn:hover{background:var(--dsw-alias-interactive-bg-hover,#8882)}
 .dshm-btn[aria-pressed=true]{background:var(--dshm-run);border-color:var(--dshm-run);color:#fff}
+.dshm-member{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;max-width:100%}.dshm-member-model select{max-width:220px;text-overflow:ellipsis}
 .dshm-btn.go{background:var(--dshm-ok);border-color:var(--dshm-ok);color:#fff}
 .dshm-btn.no{border-color:var(--dshm-bad);color:var(--dshm-bad)}
 .dshm-btn.primary{border-color:var(--dshm-run);color:var(--dsw-alias-label-link,#6ea8fe)}
@@ -478,7 +481,7 @@ function Board({ sessionId }: { sessionId?: string }) {
         h('div', { className: 'dshm-hd' }, h('h2', null, '总管看板'),
           h('div', { className: 'dshm-meta', 'data-testid': 'dshm-board-meta' }, st.data ? `${st.data.project ? `项目 ${st.data.project.id} · ` : ''}总管 ${({ running: '忙', idle: '空闲', cold: '未加载' } as any)[sessions.find(s => s.id === master)?.live] ?? '—'} · 北京时间 ${showTime(st.data.now)} · ${sessions.filter(s => s.role === 'exec' && s.status !== 'closed').length} 个${st.data.project ? '成员' : '执行会话'}` : '加载中…')),
         // G11-2 总管状态栏（忙闲 + 正在什么、下次保底、三个可点的计数、执行会话块）
-        st.data?.statusBar && h(StatusBar, { sb: st.data.statusBar, now: st.data.now, waiting: st.data.waiting ?? [], tasks: st.data.tasks ?? [],
+        st.data?.statusBar && h(StatusBar, { sb: st.data.statusBar, now: st.data.now, waiting: st.data.waiting ?? [], tasks: st.data.tasks ?? [], sessions, sid: sessionId, onChanged: st.reload,
           onAsks: () => setMine(true), onTask: (task: string) => setNav({ view: 'task', task }) }),
         // G5-F ⑧ 窄屏折行，最右的「会话（N）」「通知」不会被截掉（以前是横向滑、没提示）
         h('div', { className: 'dshm-tools wrap', 'data-testid': 'dshm-board-tools', role: 'toolbar' },
@@ -488,7 +491,8 @@ function Board({ sessionId }: { sessionId?: string }) {
           h('button', { className: 'dshm-btn', 'aria-pressed': mine, onClick: () => setMine(x => !x) }, `只看等我（${needCount}）`),
           h('button', { className: 'dshm-btn', 'aria-pressed': archived, onClick: () => { setArchived(x => !x); setHiddenView(false); setNav({ view: 'list' }) } }, '已归档'),
           h('button', { className: 'dshm-btn', 'data-testid': 'dshm-view-hidden', 'aria-pressed': hiddenView, onClick: () => { setHiddenView(x => !x); setArchived(false); setNav({ view: 'list' }) } }, `已收起（${st.data?.hiddenCount ?? 0}）`),
-          h('button', { className: 'dshm-btn', 'aria-pressed': n.view === 'sessions', onClick: () => setNav(n.view === 'sessions' ? { view: 'list' } : { view: 'sessions' }) }, `会话（${sessions.length}）`),
+          // G23：以前是开关（再点一下切回任务列表），名字也看不出模型在这页 ⇒ 改成和「近 7 天」一样的分页：点了就停在这页，回任务列表点「近 7 天」
+          h('button', { className: 'dshm-btn', 'data-testid': 'dshm-view-sessions', 'aria-pressed': n.view === 'sessions', title: '每个会话的状态、手上的任务、在用的模型（可换）', onClick: () => setNav({ view: 'sessions' }) }, `会话与模型（${sessions.length}）`),
           notify.supported && h('button', { className: 'dshm-btn', 'aria-pressed': notify.on, onClick: notify.toggle, title: '有等你定或需要你处理的任务时提醒（60 秒内合并成一条）' }, notify.on ? '通知：开' : '通知：关')),
         st.locked ? h(LockedBanner, { info: st.locked, onDone: st.reload }) : st.error && h('div', { className: 'dshm-err' }, st.error),
         h('div', { className: 'dshm-body' }, n.view === 'sessions' ? h(SessionsList, { sessions, now: st.data?.now, unenrolled: st.data?.unenrolled ?? [], onChanged: st.reload })
@@ -514,7 +518,12 @@ function SearchBar({ tasks, q, setQ, fState, setFState, fOwner, setFOwner }: any
  * G11-2 总管状态栏。「正在」只有工具名 + 说明（服务端已裁好，见 status-bar.ts）；计数可点：
  * 等你定 ⇒ 只看等我；等你点 ⇒ 打开第一个在等你点的会话；受阻 ⇒ 打开第一件受阻的任务。成员块点了打开那个会话。
  */
-function StatusBar({ sb, now, waiting, tasks, onAsks, onTask }: { sb: any; now?: string; waiting: any[]; tasks: any[]; onAsks: () => void; onTask: (task: string) => void }) {
+function StatusBar({ sb, now, waiting, tasks, sessions, sid, onChanged, onAsks, onTask }: { sb: any; now?: string; waiting: any[]; tasks: any[]; sessions: any[]; sid?: string; onChanged?: () => void; onAsks: () => void; onTask: (task: string) => void }) {
+  // G23：成员小卡旁直接显示在用的模型、能换（以前只在「会话」页里，Frank 在 3090 找不到）。没有成员就不拉模型目录
+  const models = usePoll(() => sb.members.length ? getJson(withSession('/api/dsh-master/models', sid)) : Promise.resolve(undefined), [sid, sb.members.length > 0], 30_000)
+  // G23（issue #4）：项目合计花了多少（配了单价才有金额，否则只写 token）
+  const usage = usePoll(() => getJson(withSession('/api/dsh-master/usage', sid)), [sid], 30_000)
+  const total = usage.data?.supported ? usage.data.total : undefined
   const live = (x: string) => (({ running: '忙', idle: '空闲', cold: '未加载' } as any)[x] ?? '—')
   const blocked = tasks.find((t: any) => t.state === '受阻')
   const count = (key: string, label: string, n: number, onClick?: () => void, bad = key === 'blocked', title?: string) => h('button', { key, className: `dshm-btn${n ? (bad ? ' cnt-bad' : ' cnt-on') : ''}`, 'data-count': key, 'data-n': n, ...(bad && n ? { 'data-overdue': '1' } : {}), ...(title ? { title } : {}), disabled: !n || !onClick, onClick }, `${label} ${n}`)
@@ -523,15 +532,22 @@ function StatusBar({ sb, now, waiting, tasks, onAsks, onTask }: { sb: any; now?:
       `总管 ${live(sb.master.live)}`,
       sb.master.doing ? ` · ${sb.master.live === 'running' ? '正在' : '上一步'}：${sb.master.doing}${sb.master.doingAt ? `（${showTime(sb.master.doingAt, now)}）` : ''}` : '',
       h('span', { 'data-testid': 'dshm-sb-next' }, ` · 下次保底 ${sb.nextSchedule ? showTime(sb.nextSchedule, now) : '—'}`),
-      sb.nextReminder ? h('span', { 'data-testid': 'dshm-sb-reminder', title: sb.nextReminder.text }, ` · 下次提醒 ${showTime(sb.nextReminder.at, now)}`) : null),
+      sb.nextReminder ? h('span', { 'data-testid': 'dshm-sb-reminder', title: sb.nextReminder.text }, ` · 下次提醒 ${showTime(sb.nextReminder.at, now)}`) : null,
+      total?.calls ? h('span', { 'data-testid': 'dshm-sb-cost', title: `本项目合计：${usageText(total, usage.data.currency)}（明细在「会话与模型」页）` },
+        total.cost !== undefined ? ` · 已花约 ${money(total.cost, usage.data.currency)}${total.unpriced?.length ? '（另有没配单价的）' : ''}` : ` · 已用 ${tokens(total.inputTokens + total.cacheReadTokens + total.cacheWriteTokens + total.outputTokens)} token（没配单价）`) : null),
     h('div', { className: 'dshm-tools wrap', 'data-testid': 'dshm-sb-counts' },
       // G14 ③c：最早一件挂超过 2 小时 ⇒ 标红，悬停写挂了多久
       count('asks', '等你定', sb.counts.asks, onAsks, !!sb.counts.asksOverdue, sb.counts.asksOldestMin != null ? `最早一件已挂 ${sb.counts.asksOldestMin >= 120 ? `${Math.floor(sb.counts.asksOldestMin / 60)} 小时` : `${sb.counts.asksOldestMin} 分钟`}${sb.counts.asksOverdue ? '，超过 2 小时' : ''}` : undefined),
       count('waiting', '等你点', sb.counts.waiting, waiting[0] ? () => openSessionWith(waiting[0].session) : undefined),
       count('blocked', '受阻', sb.counts.blocked, blocked ? () => onTask(blocked.id) : undefined)),
     sb.members.length > 0 && h('div', { className: 'dshm-tools wrap', 'data-testid': 'dshm-sb-members' },
-      ...sb.members.map((m: any) => h('button', { key: m.id, className: 'dshm-btn', 'data-member': m.id, 'data-live': m.live, onClick: () => openSessionWith(m.id), title: m.title },
-        `${m.id} ${live(m.live)}${m.tasks.length ? ` · ${m.tasks.map((t: any) => `${t.id}${t.gate ? `/${t.gate}` : ''}${t.state === '受阻' ? '（受阻）' : ''}`).join('、')}` : ' · 没活'}`))))
+      ...sb.members.map((m: any) => {
+        const s = sessions.find((x: any) => x.id === m.id)
+        return h('span', { key: m.id, className: 'dshm-member', 'data-member-wrap': m.id },
+          h('button', { className: 'dshm-btn', 'data-member': m.id, 'data-live': m.live, onClick: () => openSessionWith(m.id), title: m.title },
+            `${m.id} ${live(m.live)}${m.tasks.length ? ` · ${m.tasks.map((t: any) => `${t.id}${t.gate ? `/${t.gate}` : ''}${t.state === '受阻' ? '（受阻）' : ''}`).join('、')}` : ' · 没活'}`),
+          s ? h(ModelLine, { s, models: models.data, sid, compact: true, onChanged: () => { onChanged?.(); models.reload() } }) : null)
+      })))
 }
 
 /** G6-3 未入编：项目工作区里用别的预设建的会话（看得到，但不归总管管）。 */
@@ -778,11 +794,15 @@ function SessionsList({ sessions, now, unenrolled, onChanged }: any) {
   const b = useBoard()
   // G20：模型下拉的候选（宿主目录里现在能用的，授权清单里的排前面）。30 秒刷一次就够
   const models = usePoll(() => getJson(withSession('/api/dsh-master/models', b.sid)), [b.sid], 30_000)
+  // G23（issue #4）：每个会话的用量 / 花费（服务端按增量读会话记录）
+  const usage = usePoll(() => getJson(withSession('/api/dsh-master/usage', b.sid)), [b.sid], 30_000)
   const live = (s: any) => s.status === 'closed' ? `已关闭${s.closedBy ? `（${s.closedBy}）` : ''}` : s.live === 'running' ? '在线，忙' : s.live === 'idle' ? '在线，空闲' : '未加载'
   const tone = (s: any) => s.status === 'closed' ? 'mute' : s.live === 'running' ? 'run' : s.live === 'idle' ? 'ok' : 'mute'
   const home = (p: string) => p.replace(/^\/Users\/[^/]+/, '~')
   const m = sessions.find((s: any) => s.id === b.master)
   return h(React.Fragment, null,
+    h(ModelsHint, { data: models.data }),
+    usage.data?.supported && usage.data.total?.calls ? h('div', { className: 'dshm-grp', 'data-testid': 'dshm-usage-total', style: { fontWeight: 'normal' } }, `本项目合计：${usageText(usage.data.total, usage.data.currency)}`) : null,
     h('div', { className: 'dshm-grp', 'data-testid': 'dshm-sessions-summary' }, `管辖的会话：${sessions.filter((s: any) => s.role === 'exec').length} 个 · 总管 ${m ? live(m) : '—'} · 状态取自宿主，${showTime(now, now)}${unenrolled?.length ? ` · 未入编 ${unenrolled.length}` : ''}`),
     ...sessions.map((s: any) => h('div', { key: s.id, className: 'dshm-ev', 'data-session': s.id, style: { gridTemplateColumns: 'minmax(0,1fr) auto' } },
       h('div', { className: 'dshm-txt' },
@@ -790,7 +810,8 @@ function SessionsList({ sessions, now, unenrolled, onChanged }: any) {
         h('div', { className: 'dshm-meta' }, `${s.id} · ${s.role === 'master' ? '总管' : '成员'} · 工作区 ${home(String(s.cwd ?? ''))}`),
         h('div', { className: 'dshm-meta', 'data-open-tasks': '1' }, s.open.length ? h(React.Fragment, null, '手上未结：', ...s.open.map((t: any) => { const id = t.id; return h('button', { key: id, className: 'dshm-link', 'data-task-link': id, style: { marginRight: 8 }, onClick: () => setNav({ view: 'task', task: id }) }, `${id}（${t.state}）${t.title}`) })) : '没有未结的任务'),
         h('div', { className: 'dshm-meta', 'data-last-report': '1' }, s.lastReport ? `最近回报：${showTime(s.lastReport.at, now)} ${s.lastReport.state ?? ''}${s.lastReport.task ? ` · ${s.lastReport.task}` : ''}` : '最近回报：—'),
-        s.status !== 'closed' ? h(ModelLine, { s, models: models.data, sid: b.sid, onChanged: () => { onChanged?.(); models.reload() } }) : null),
+        s.status !== 'closed' ? h(ModelLine, { s, models: models.data, sid: b.sid, onChanged: () => { onChanged?.(); models.reload() } }) : null,
+        usage.data?.sessions?.[s.id] ? h('div', { className: 'dshm-meta', 'data-usage': s.id }, `用量：${usageText(usage.data.sessions[s.id], usage.data.currency)}`) : null),
       h('button', { className: 'dshm-btn', onClick: () => openSessionWith(s.id) }, '打开 ↗'))),
     // 未入编的会话：汇总里数了，列表里也要列出来（单独一组，能打开）
     h(Unenrolled, { list: unenrolled ?? [], now }))
@@ -800,7 +821,7 @@ function SessionsList({ sessions, now, unenrolled, onChanged }: any) {
  * G20 会话卡片上的模型：显示宿主里的实际模型（没加载显示最后一次指定的），下拉换模型。
  * 只改这个会话，不动你的全局默认模型；DSH 0.2.1 不支持就只显示、提示升级。
  */
-function ModelLine({ s, models, sid, onChanged }: any) {
+function ModelLine({ s, models, sid, onChanged, compact }: any) {
   const [err, setErr] = React.useState<string>(); const [busy, setBusy] = React.useState(false)
   const list: Array<{ key: string; label: string; allowed: boolean }> = models?.models ?? []
   const cur: string = s.model ?? ''
@@ -812,6 +833,17 @@ function ModelLine({ s, models, sid, onChanged }: any) {
     try { await postJson(withSession('/api/dsh-master/action', sid), { action: 'set-model', session: s.id, model: to }); onChanged?.() } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
   }
   const canPick = models?.supported && list.length > 0
+  // G23 紧凑版（任务视图顶部成员小卡旁）：下拉本身显示当前模型，选别的就换；换不了时只显示模型名
+  if (compact) {
+    if (!canPick) return h('span', { className: 'dshm-meta', 'data-model-compact': s.id, title: '这个会话在用的模型' }, shown)
+    const opts = list.some(m => m.key === cur) || !cur ? list : [{ key: cur, label: shown, allowed: false }, ...list]
+    return h('span', { className: 'dshm-member-model' },
+      h('select', { className: 'dshm-btn', 'data-model-pick': s.id, 'aria-label': `${s.title} 在用的模型（选别的就换，只改这个会话）`, title: '在用的模型：选别的就换，只改这个会话，不动全局默认模型', disabled: busy, value: cur,
+        onChange: (e: any) => void change(e.target.value) },
+        ...(cur ? [] : [h('option', { key: '', value: '' }, 'DSH 默认模型')]),
+        ...opts.map(m => h('option', { key: m.key, value: m.key }, `${m.key === cur ? shown : m.label}${m.allowed ? ' · 总管可挑' : ''}`))),
+      err ? h('span', { className: 'dshm-err', role: 'alert' }, ` ${err}`) : null)
+  }
   return h('div', { className: 'dshm-meta', 'data-model': cur || 'default' },
     '模型：', h('b', null, shown),
     canPick ? h('select', { 'data-model-select': s.id, 'aria-label': `给 ${s.title} 换模型`, disabled: busy, value: '', style: { marginLeft: 8, maxWidth: '100%' },
@@ -820,6 +852,23 @@ function ModelLine({ s, models, sid, onChanged }: any) {
       ...list.map(m => h('option', { key: m.key, value: m.key, disabled: m.key === cur }, `${m.label}${m.allowed ? ' · 总管可挑' : ''}${m.key === cur ? '（当前）' : ''}`))) : null,
     models && models.supported === false ? h('span', { 'data-model-unsupported': '1' }, ' · 这个 DSH 版本（0.2.1）不支持单独给会话换模型，升级到 0.2.2 后可以在这里换') : null,
     err ? h('span', { className: 'dshm-err', style: { display: 'block' } }, err) : null)
+}
+
+/**
+ * G23「会话与模型」页顶部：总管能挑哪些模型、来源、没授权时怎么开（以前界面上看不到，只有总管调 master_models 才知道）。
+ * 宿主不支持按会话选模型（0.2.1）时不显示：卡片上已经有升级提示。
+ */
+function ModelsHint({ data }: { data: any }) {
+  if (!data || data.supported === false) return null
+  const allowed: any[] = data.allowed ?? []
+  const name = (m: any) => m.name ?? m.model
+  const how = `${HOST_MODEL_SELECTION_PATH}打开「允许 Agent 为子智能体选择模型」、勾几个、保存（这份清单也会限制 DSH 子智能体自己能选的模型），或在插件配置写 memberModels.allowed`
+  if (!allowed.length) return h('div', { className: 'dshm-wait', 'data-testid': 'dshm-models-hint', 'data-source': 'none', role: 'note' },
+    '总管能挑的模型：还没授权。总管派活时不能给成员指定模型，成员都用 DSH 默认模型；你在下面（或任务列表顶部成员小卡旁）照样能给任何会话换模型。',
+    h('div', { style: { marginTop: 4 } }, `要让总管按活挑模型：${how}。`))
+  const from = data.source === 'config' ? '插件配置 memberModels.allowed' : `DSH ${HOST_MODEL_SELECTION_PATH}，这份清单也限制子智能体`
+  return h('div', { className: 'dshm-grp', 'data-testid': 'dshm-models-hint', 'data-source': data.source, role: 'note', style: { fontWeight: 'normal' } },
+    `总管能挑的模型（来自 ${from}）：`, allowed.map(m => `${name(m)}${m.available === false ? '（现在用不了）' : ''}`).join('、'), '。下拉里标「总管可挑」的就是这些；你自己可以换成任何模型。')
 }
 
 // ---------------- 原生对话里的小部件 ----------------

@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import type { DeliveryPort, DeliverInput } from './delivery.ts'
 import { SOURCE_KIND } from './delivery.ts'
 import type { SessionPort, LiveStatus, AllowedRoute, ModelChoice, AllowedModels, CatalogModel } from './core.ts'
+import { routeKey } from './core.ts'
 import type { PanelPort, ContentPart, TurnText } from './panel-service.ts'
 import type { Role } from './store.ts'
 
@@ -19,7 +20,9 @@ export interface PortOptions {
   sessionModel?: { provider: string; model: string } | undefined
   permissionPreset: string
   /** G20：插件配置里给总管挑的模型（优先于宿主「子智能体 → 模型选择」）。 */
-  memberModels?: Array<{ provider: string; model: string; note?: string }> | undefined
+  memberModels?: Array<{ provider: string; model: string; note?: string; price?: Price }> | undefined
+  /** G23（issue #4）：模型单价（每百万 token）。memberModels 里的 price 优先。 */
+  pricing?: PricingConfig | undefined
 }
 
 /** 宿主没有「只给这个会话选模型、不改默认」的接口（DSH 0.2.1 没有 agent.model）。 */
@@ -32,16 +35,23 @@ const validRoutes = (list: unknown): AllowedRoute[] => (Array.isArray(list) ? li
 const SUBAGENT_MODEL_SELECTION_NS = 'subagent-model-selection-settings'
 
 import { pendingFromRecord, type PendingInRecord } from './waiting.ts'
+import { addUsage, emptyUsage, validPrice, type Price, type PricingConfig, type Usage } from './cost.ts'
 function deepFreeze<T>(o: T): T {
   if (o && typeof o === 'object') { Object.freeze(o); for (const v of Object.values(o)) deepFreeze(v) }
   return o
 }
 
 async function readEvents(ctx: Ctx, sessionId: string, each: (e: any) => void): Promise<void> {
+  await readEventsFrom(ctx, sessionId, 0, each)
+}
+
+/** 从第 offset 条往后读，返回读完后的位置（G23 用量按增量累加，不每次从头读）。 */
+async function readEventsFrom(ctx: Ctx, sessionId: string, start: number, each: (e: any) => void): Promise<number> {
   await ctx.sessionPersistence.flush()
   const handle = await ctx.sessionPersistence.open(sessionId, 'read')
+  let offset = start
   try {
-    for (let offset = 0; ;) {
+    for (;;) {
       const { events } = await handle.read(offset, 512)
       if (!events.length) break
       for (const e of events) each(e)
@@ -51,11 +61,14 @@ async function readEvents(ctx: Ctx, sessionId: string, each: (e: any) => void): 
     if (typeof handle[Symbol.asyncDispose] === 'function') await handle[Symbol.asyncDispose]()
     else await handle.close?.()
   }
+  return offset
 }
 
 export class DshPorts implements DeliveryPort, SessionPort, PanelPort {
   /** 每个 Agent 会话里已经有的 dsh-master 消息 ID（实时事件 + 持久历史）。 */
   private readonly seen = new WeakMap<object, { ids: Set<string>; loaded?: Promise<void> }>()
+  /** G23：每个会话已读到第几条、按模型累计的用量。同一会话同时只读一次（后来的等前一次）。 */
+  private readonly usageCache = new Map<string, { offset: number; byModel: Map<string, Usage>; busy?: Promise<void> }>()
   constructor(private readonly ctx: Ctx, private readonly opts: PortOptions, private readonly faultFile?: string) {
     ctx.on('session/event', (session: any, event: any) => {
       if (event?.type !== 'user/message' || event.data?.source?.kind !== SOURCE_KIND) return
@@ -169,7 +182,7 @@ export class DshPorts implements DeliveryPort, SessionPort, PanelPort {
   /**
    * 总管能给成员挑的模型（G20，Frank 定：两种来源都支持）：
    * 1. 插件配置 memberModels.allowed（写了就只用它）；
-   * 2. 宿主「设置 → 子智能体 → 模型选择」：先读服务 subagentModelSelection.current()，读不到再读 settings.describe()。
+   * 2. 宿主插件页「内置插件配置 → 子智能体 → 模型选择」：先读服务 subagentModelSelection.current()，读不到再读 settings.describe()。
    * 都没有 ⇒ 空清单（总管不能挑）。每条带宿主目录里的显示名、能不能用；只放有值的字段（PR #2 栽在 undefined 上，宿主拒收）。
    */
   async allowedModels(): Promise<AllowedModels> {
@@ -235,6 +248,42 @@ export class DshPorts implements DeliveryPort, SessionPort, PanelPort {
       }
     })
     return cur
+  }
+
+  /**
+   * G23（issue #4）：这个会话按模型累计的用量（assistant/message 的 usage；模型取 message.source）。
+   * 增量读：记住读到第几条，下次只读新的。会话不存在 / 读不了 ⇒ 返回已有的累计（可能是空）。
+   */
+  async usage(id: string): Promise<Map<string, Usage>> {
+    let c = this.usageCache.get(id)
+    if (!c) { c = { offset: 0, byModel: new Map() }; this.usageCache.set(id, c) }
+    const cur = c
+    while (cur.busy) await cur.busy
+    cur.busy = (async () => {
+      try {
+        cur.offset = await readEventsFrom(this.ctx, id, cur.offset, e => {
+          if (e?.type !== 'assistant/message' || !e.data?.usage) return
+          const src = pickRoute(e.data?.message?.source)
+          const key = src ? routeKey(src) : '?'
+          let u = cur.byModel.get(key)
+          if (!u) { u = emptyUsage(); cur.byModel.set(key, u) }
+          addUsage(u, e.data.usage)
+        })
+      } catch { /* 会话还没落盘 / 读不了：用已有的 */ }
+    })()
+    try { await cur.busy } finally { cur.busy = undefined }
+    return cur.byModel
+  }
+
+  /** G23：某个模型的单价（memberModels 里的 price 优先，其次 pricing.models）。没配 ⇒ undefined。 */
+  priceOf(r: AllowedRoute): Price | undefined {
+    const m = (this.opts.memberModels ?? []).find(x => x?.provider === r.provider && x?.model === r.model)
+    return validPrice(m?.price) ?? validPrice(this.opts.pricing?.models?.[routeKey(r)])
+  }
+
+  currency(): string {
+    const c = this.opts.pricing?.currency
+    return typeof c === 'string' && c.trim() ? c.trim() : '¥'
   }
 
   async lastAssistantText(id: string): Promise<string | undefined> {

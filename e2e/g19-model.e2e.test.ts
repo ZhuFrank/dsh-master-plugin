@@ -62,7 +62,9 @@ function helpers(sb: Sandbox) {
 it(`G20：总管挑模型 / 换模型 / 看板换模型（DSH ${hostVersion}）`, async () => {
   const base = path.join(E2E_WORK, `g19-model-${Date.now()}`)
   const dir = path.join(base, 'w'); fs.mkdirSync(dir, { recursive: true })
-  const sb = await createSandbox({ name: 'g19-model', root: E2E_SANDBOX, plugins: [path.join(ROOT, 'packages/dsh-master')] })
+  // G23（issue #4）：只给 mock-2 配单价（假模型每次报 10 输入 + 5 输出 ⇒ 每次 0.01 + 0.01）；mock-1 不配 ⇒ 只计 token
+  const sb = await createSandbox({ name: 'g19-model', root: E2E_SANDBOX, plugins: [path.join(ROOT, 'packages/dsh-master')],
+    pluginConfig: { pricing: { models: { 'mock/mock-2': { input: 1000, cacheRead: 100, output: 2000 } } } } })
   cleanups.push(() => sb.dispose())
   patchProfile(sb.home, true)
   await sb.start()
@@ -133,23 +135,68 @@ it(`G20：总管挑模型 / 换模型 / 看板换模型（DSH ${hostVersion}）`
   await p.ev(`(()=>{const el=[...document.querySelectorAll('*')].find(e=>e.children.length===0&&e.textContent.trim()==='继续');el&&(el.closest('button')||el).click()})()`); await sleep(600)
   await p.waitFor('左侧入口', `!!document.querySelector('[aria-label*="总管看板"]')`)
   await p.ev(`document.querySelector('[aria-label*="总管看板"]').click()`)
-  await p.waitFor('看板', `[...document.querySelectorAll('button')].some(b=>/^会话（\\d+）$/.test(b.textContent.trim()))`, 15_000)
-  await p.ev(`[...document.querySelectorAll('button')].find(b=>/^会话（\\d+）$/.test(b.textContent.trim())).click()`)
+  await p.waitFor('看板', `[...document.querySelectorAll('button')].some(b=>/^会话与模型（\\d+）$/.test(b.textContent.trim()))`, 15_000)
+  // G23：看板首页（任务列表）顶部的成员小卡旁就有模型下拉，显示的是在用的模型
+  await p.waitFor('成员小卡旁 D 的模型下拉', `document.querySelector('[data-testid=dshm-sb-members] [data-model-pick="exec-d"]')?.value==='mock/mock-2'`, 35_000)
+  expect(await p.ev(`document.querySelector('[data-testid=dshm-sb-members] [data-model-pick="exec-b"]').value`)).toBe('mock/mock-2')
+  await p.shot(path.join(E2E_WORK, `g23-front-${hostVersion}.png`))
+  await p.ev(`[...document.querySelectorAll('button')].find(b=>/^会话与模型（\\d+）$/.test(b.textContent.trim())).click()`)
+  // G23：页顶写着总管能挑哪些（来自宿主子智能体设置 ⇒ 说明它也限制子智能体）；再点一次按钮还停在这页（以前是开关）
+  await p.waitFor('模型提示行', `document.querySelector('[data-testid=dshm-models-hint]')?.dataset.source==='host'`, 35_000)
+  expect(await p.ev<string>(`document.querySelector('[data-testid=dshm-models-hint]').innerText`)).toMatch(/总管能挑的模型（来自 DSH 侧栏「插件」→「内置插件配置」里的「子智能体」→「模型选择」，这份清单也限制子智能体）：Mock 2/)
+  await p.ev(`[...document.querySelectorAll('button')].find(b=>/^会话与模型（\\d+）$/.test(b.textContent.trim())).click()`); await sleep(500)
+  expect(await p.ev(`[...document.querySelectorAll('button')].find(b=>/^会话与模型（\\d+）$/.test(b.textContent.trim())).getAttribute('aria-pressed')`)).toBe('true')
+  await p.shot(path.join(E2E_WORK, `g23-sessions-${hostVersion}.png`))
   await p.waitFor('B 的模型行', `!!document.querySelector('[data-session="exec-b"] [data-model="mock/mock-2"]')`, 15_000)
   await p.waitFor('B 的下拉', `!!document.querySelector('[data-model-select="exec-b"] option[value="mock/mock-1"]')`, 35_000)
   expect(await p.ev<string>(`document.querySelector('[data-session="exec-b"] [data-model]').innerText`)).toContain('Mock 2')
+  // G23 抽查 ①：总管 master_set_model 把 B 换到 mock-2 之后，看板（卡片 + 顶部小卡）显示的就是 mock-2
+  expect(await p.ev(`document.querySelector('[data-testid=dshm-sb-members] [data-model-pick="exec-b"]').value`)).toBe('mock/mock-2')
+  await p.shot(path.join(E2E_WORK, `g23-b-switched-by-master-${hostVersion}.png`))
   await p.ev(`(()=>{const s=document.querySelector('[data-model-select="exec-b"]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(s,'mock/mock-1');s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
   await sb.waitFor('宿主里 B 换回 mock-1', async () => JSON.stringify((await h.model('exec-b')).current) === JSON.stringify(M1) || undefined, 15_000)
   await p.waitFor('看板显示换好了', `!!document.querySelector('[data-session="exec-b"] [data-model="mock/mock-1"]')`, 15_000)
+  // G23 抽查 ①：用户在看板把 B 换回 mock-1 之后立刻截（顶部成员小卡的下拉也跟着变）
+  await p.waitFor('顶部小卡也是 mock-1', `document.querySelector('[data-testid=dshm-sb-members] [data-model-pick="exec-b"]')?.value==='mock/mock-1'`, 15_000)
+  await p.shot(path.join(E2E_WORK, `g23-b-switched-by-user-${hostVersion}.png`))
   expect(await h.turnModel('exec-b', 'b-hello-panel')).toBe('mock-1')
   expect((await h.model('master')).default).toEqual(M1)
   const ev = await sb.get<any[]>('/dsh-master-debug/events?type=session/model')
   expect(ev.map(e => [e.session, e.data.by, e.data.via, e.data.to])).toEqual([['master', 'master', 'set', 'mock/mock-2'], ['exec-d', 'master', 'spawn', 'mock/mock-2'], ['exec-b', 'master', 'set', 'mock/mock-2'], ['exec-b', 'user', 'panel', 'mock/mock-1']])
 
+  // G23（issue #4）：真宿主记的用量读得出来；配了价的有金额，没配价的只计 token
+  const ss = JSON.parse(await h.tool('master', 'master_sessions', {}))
+  const su = (id: string) => ss.sessions.find((x: any) => x.id === id)?.usage
+  expect(su('exec-d')).toMatchObject({ byModel: [{ model: 'mock/mock-2' }] })
+  expect(su('exec-d').calls).toBeGreaterThan(0)
+  expect(su('exec-d').cost).toBeGreaterThan(0)
+  expect(su('exec-d').unpriced).toBeUndefined()
+  expect(su('exec-b').unpriced).toEqual(['mock/mock-1'])
+  expect(su('exec-b').byModel.find((r: any) => r.model === 'mock/mock-1').cost).toBeUndefined()
+  expect(su('exec-b').byModel.find((r: any) => r.model === 'mock/mock-1').inputTokens).toBeGreaterThan(0)
+  expect(ss.spent).toMatchObject({ currency: '¥', unpriced: ['mock/mock-1'] })
+  expect(ss.spent.cost).toBeGreaterThan(0)
+  // 看板：「会话与模型」页每张卡片的用量行 + 项目合计；顶上状态栏的合计
+  await p.waitFor('D 的用量行有金额', `/约 ¥/.test(document.querySelector('[data-usage="exec-d"]')?.innerText ?? '')`, 35_000)
+  expect(await p.ev<string>(`document.querySelector('[data-usage="exec-d"]').innerText`)).toMatch(/ · 约 ¥\d+\.\d\d$/) // 全配了价：只写「约」，没有「已配价部分」
+  await p.waitFor('B 的用量行', `/已配价部分约 ¥\\d+\\.\\d\\d，另有 \\d+ 次调用没配单价（mock.mock-1），只计 token$/.test(document.querySelector('[data-usage="exec-b"]')?.innerText ?? '')`, 35_000)
+  expect(await p.ev<string>(`document.querySelector('[data-testid=dshm-usage-total]').innerText`)).toMatch(/^本项目合计：\d+ 次调用 · 输入 .* · 已配价部分约 ¥\d+\.\d\d，另有 \d+ 次调用没配单价（mock.mock-1），只计 token$/)
+  expect(await p.ev<string>(`document.querySelector('[data-testid=dshm-sb-cost]').innerText`)).toMatch(/已花约 ¥\d+\.\d\d（另有没配单价的）/)
+  await p.shot(path.join(E2E_WORK, `g23-cost-${hostVersion}.png`))
+
+  // G23：回任务列表，在成员小卡旁的下拉把 D 换成 mock-1：只改 D，全局默认不变，记成用户在看板换的
+  await p.ev(`[...document.querySelectorAll('[data-testid=dshm-board-tools] button')].find(b=>b.textContent.trim()==='近 7 天').click()`)
+  await p.waitFor('首页 D 的下拉', `!!document.querySelector('[data-testid=dshm-sb-members] [data-model-pick="exec-d"] option[value="mock/mock-1"]')`, 35_000)
+  await p.ev(`(()=>{const s=document.querySelector('[data-testid=dshm-sb-members] [data-model-pick="exec-d"]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(s,'mock/mock-1');s.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+  await sb.waitFor('宿主里 D 换成 mock-1', async () => JSON.stringify((await h.model('exec-d')).current) === JSON.stringify(M1) || undefined, 15_000)
+  await p.waitFor('首页显示换好了', `document.querySelector('[data-testid=dshm-sb-members] [data-model-pick="exec-d"]')?.value==='mock/mock-1'`, 15_000)
+  expect((await h.model('master')).default).toEqual(M1)
+  expect((await sb.get<any[]>('/dsh-master-debug/events?type=session/model')).map(e => [e.session, e.data.by, e.data.via, e.data.to]).at(-1)).toEqual(['exec-d', 'user', 'panel', 'mock/mock-1'])
+
   // 重启：各会话的模型保持，默认仍是 mock-1
   await sb.restart()
   expect((await h.model('master')).default).toEqual(M1)
-  expect(await h.turnModel('exec-d', 'd-hello-R')).toBe('mock-2')
+  expect(await h.turnModel('exec-d', 'd-hello-R')).toBe('mock-1')
   expect(await h.turnModel('exec-b', 'b-hello-R')).toBe('mock-1')
 }, 300_000)
 
@@ -157,7 +204,7 @@ it(`G20：sessionModel 不改全局默认 + memberModels 优先于宿主设置�
   const base = path.join(E2E_WORK, `g19-model-cfg-${Date.now()}`)
   const dir = path.join(base, 'w'); fs.mkdirSync(dir, { recursive: true })
   const sb = await createSandbox({ name: 'g19-model-cfg', root: E2E_SANDBOX, plugins: [path.join(ROOT, 'packages/dsh-master')],
-    pluginConfig: { sessionModel: M2, memberModels: { allowed: [{ provider: 'mock', model: 'mock-1', note: '默认那个' }] } } })
+    pluginConfig: { sessionModel: M2, memberModels: { allowed: [{ provider: 'mock', model: 'mock-1', note: '默认那个', price: { input: 1, output: 2 } }] }, pricing: { currency: '$' } } })
   cleanups.push(() => sb.dispose())
   patchProfile(sb.home, true) // 宿主设置授权的是 mock-2；插件配置写的是 mock-1 ⇒ 总管只能挑 mock-1
   await sb.start()
@@ -167,12 +214,21 @@ it(`G20：sessionModel 不改全局默认 + memberModels 优先于宿主设置�
   expect(models).toContain('"source":"config"')
   expect(models).toContain('"note":"默认那个"')
   expect(models).not.toContain('mock-2')
+  // G23：memberModels 里每条可以带 price ⇒ master_models 给 perCall、cheapest，币种照配置
+  expect(JSON.parse(models)).toMatchObject({ currency: '$', cheapest: 'mock/mock-1', models: [{ model: 'mock-1', price: { input: 1, output: 2 }, perCall: 0.154 }] })
 
   await h.tool('master', 'master_spawn', { name: 'c', cwd: dir, title: '成员 C' })
   if (perSession) {
     // 插件建的会话按 sessionModel 用 mock-2，但你的全局默认仍是 mock-1（0.2.4 会被改成 mock-2）
     expect(await h.turnModel('exec-c', 'c-hello')).toBe('mock-2')
     expect((await h.model('master')).default).toEqual(M1)
+    // G23：C 跑的是 mock-2，没配单价 ⇒ 只有 token，不出金额
+    const ss = JSON.parse(await h.tool('master', 'master_sessions', {}))
+    const c = ss.sessions.find((x: any) => x.id === 'exec-c').usage
+    expect(c.calls).toBeGreaterThan(0)
+    expect(c.inputTokens).toBeGreaterThan(0)
+    expect('cost' in c).toBe(false)
+    expect(c.unpriced).toEqual(['mock/mock-2'])
   } else {
     // 0.2.1：只能用 selectModel，会顺带改默认（README 已知问题写明）
     expect(await h.turnModel('exec-c', 'c-hello')).toBe('mock-2')

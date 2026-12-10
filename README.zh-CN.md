@@ -33,7 +33,8 @@ dsh-master 把这些记账的活交给插件：
 |---|---|
 | **项目制总管** | 用「dsh-master 总管」预设在某个目录新建会话，这个目录就登记成项目。每个项目有自己的总管、成员、数据库、任务书、手册和 devlog。总管的预设不带 write / edit 工具：它派活、验收，不自己改文件。 |
 | **结构化派活与回报** | 总管用 `master_dispatch`、`master_send`、`master_spawn`、`master_close`；成员用 `master_report` 回报，状态只有六种：进展、等待、受阻、失败、就绪、完成。消息由插件以自己的来源直接投给目标 Agent，不冒充用户；会去重、会退避重试，没投出去的重启后接着投。 |
-| **每个成员可以挑不同模型**（0.2.5） | `master_spawn` 多一个可选参数 `model`，`master_models` 列出总管能挑的：插件配置 `memberModels.allowed`，没写就用 DSH **设置 → 子智能体 → 模型选择** 里勾的。`master_set_model` 给已有成员换模型。看板「会话」页显示每个会话实际在用的模型，下拉就能换。只改那一个会话，不动你的全局默认模型。不写 `model` 就用 DSH 的默认模型。需要 DSH 0.2.2 及以上。 |
+| **每个成员可以挑不同模型**（0.2.5） | `master_spawn` 多一个可选参数 `model`，`master_models` 列出总管能挑的：插件配置 `memberModels.allowed`，没写就用 DSH 侧栏 **插件** → **内置插件配置** → **子智能体** → **模型选择** 里勾的（打开「允许 Agent 为子智能体选择模型」再勾）。`master_set_model` 给已有成员换模型。看板顶部每个成员旁边就显示它在用的模型，下拉就能换；「会话与模型」页列出所有会话的模型，顶上写着总管现在能挑哪些、没授权时怎么开（0.2.7）。只改那一个会话，不动你的全局默认模型。不写 `model` 就用 DSH 的默认模型。需要 DSH 0.2.2 及以上。 |
+| **花了多少钱看得见**（0.2.7） | 宿主记下每次调用的 token（没命中缓存的输入、缓存读、缓存写、输出）；你在配置里填上单价，插件就折算成钱。`master_sessions` 给每个会话的用量和花费，外加项目合计；看板顶上显示「已花约 ¥…」，「会话与模型」页每张卡片一行用量。`master_models` 给每个模型一次典型调用约多少钱、哪个最便宜；总管守则加了「成本」一节：派大活先算账，超出预期先问你。没配单价的模型只计 token，不估钱。 |
 | **闸门与验收** | 重任务必须先写任务书（`task_spec_write`），写明目标、交付物、验收标准、红线、预计耗时。闸门显示在看板上；`master_review` 把通过或打回记进时间线。 |
 | **在看板上问你** | 成员不能直接打断你。需要你拍板的事，由总管用 `master_ask_user` 代问：看板上出现一张「等你定」卡片，点选项就是回答，答案再转给成员。 |
 | **devlog 记忆** | 每个项目有自己的开发日志、决策日志和记忆，工具是 `devlog_add`、`devlog_recall`、`decision_add`、`memory_write`。按标签回忆（标签按 IDF 加权）；要写相关文件、或这一步提到相关话题之前，插件会自动推送前情。 |
@@ -70,7 +71,7 @@ dsh-master 把这些记账的活交给插件：
 **A. 装进日常 profile（`web`）。** 先停掉 `dsh web`，然后运行：
 
 ```sh
-dsh plugin --profile web add https://github.com/ZhuFrank/dsh-master-plugin/releases/download/v0.2.6/dsh-master-0.2.6.tgz
+dsh plugin --profile web add https://github.com/ZhuFrank/dsh-master-plugin/releases/download/v0.2.7/dsh-master-0.2.7.tgz
 ```
 
 再启动 `dsh web`，刷新网页。也可以从 npm 装：`dsh plugin --profile web add dsh-master`。
@@ -82,7 +83,7 @@ dsh plugin --profile web add https://github.com/ZhuFrank/dsh-master-plugin/relea
 ```sh
 export DSH_HOME=~/.dsh-master DSH_AGENTS_HOME=~/.dsh-master/agents-home
 dsh --profile master --from-default-profile web --dump-config > /dev/null   # 第一次：建 profile
-dsh plugin --profile master add https://github.com/ZhuFrank/dsh-master-plugin/releases/download/v0.2.6/dsh-master-0.2.6.tgz
+dsh plugin --profile master add https://github.com/ZhuFrank/dsh-master-plugin/releases/download/v0.2.7/dsh-master-0.2.7.tgz
 dsh --profile master --port 3090                                            # 打开 http://127.0.0.1:3090
 ```
 
@@ -109,7 +110,7 @@ dsh plugin --profile web add link:$PWD/packages/dsh-master
   - 装完 Node、设好 `DSH_HOME` 之后要开一个新终端，旧终端里还是旧的 `PATH` / 环境变量。
   - 工作目录用自己的账号（非管理员）建。所有者是 Administrators 的目录，DSH 沙盒加不上权限，`pwsh` 命令全会失败。
   - `dsh web` 和桌面端可以共用一个 `DSH_HOME`（模型 key 共用），但插件状态目录也是共用的：两边别同时开，后开的那个插件起不来。
-  - 桌面端装下载好的 `.tgz`：在「插件 → 添加插件」里填文件路径（比如 `E:\Downloads\dsh-master-0.2.6.tgz`）；命令行改不了桌面端的配置，会被拒绝。
+  - 桌面端装下载好的 `.tgz`：在「插件 → 添加插件」里填文件路径（比如 `E:\Downloads\dsh-master-0.2.7.tgz`）；命令行改不了桌面端的配置，会被拒绝。
 - 守卫按命令里写出来的东西判断：命令里只要提到状态目录（比如提交说明或字符串里写了 `.dsh-master`），又带着不是只读的命令，也会被拦。换个说法，或者改用 `read` / dsh-master 工具。
 
 ## 快速上手
@@ -135,7 +136,11 @@ dsh plugin --profile web add link:$PWD/packages/dsh-master
     credentialPaths: []                    # 再加几个谁都不能读的凭据文件 / 目录（下面那几个默认的总是在）
     memberModels:                          # 可选：总管能给成员挑的模型（不写就用 DSH 的子智能体模型选择）
       allowed:
-        - { provider: my-provider, model: my-strong-model, note: "强，验收和难活用" }   # ID 照「设置 → 模型」里的写
+        - { provider: my-provider, model: my-strong-model, note: "强，验收和难活用", price: { input: 4, cacheRead: 0.1, output: 12 } }   # ID 照「设置 → 模型」里的写
+    pricing:                               # 可选（0.2.7）：单价，每百万 token；没配的模型只计 token
+      currency: "¥"
+      models:
+        my-provider/my-cheap-model: { input: 1, cacheRead: 0.02, output: 4 }
 ```
 
 | 配置 | 默认值 | 含义 |
@@ -148,7 +153,8 @@ dsh plugin --profile web add link:$PWD/packages/dsh-master
 | `directToMember` | `true` | 允许直接找成员（见「直接找成员」）。写 `false` 回到 0.1.x 的做法：你的每一轮话和看板上的回答都经总管。 |
 | `secretPaths` | `[$DSH_HOME/logs]` | 非总管会话不能读的目录（dsh.log 里有登录令牌）。 |
 | `credentialPaths` | `[]` | 再加几个**任何会话**都不能读写的凭据文件或目录，总管也不行。`$DSH_HOME/.credentials.yaml`（模型 key 和网页登录 cookie 的签名密钥）、`$DSH_HOME/.env`、`$DSH_HOME/liveshare/` 总是在名单里；改过凭据文件位置的，把新位置加进来。 |
-| `memberModels.allowed` | — | 总管能给成员挑的模型（`[{ provider, model, note? }]`，note 给总管看）。写了就只用这些；没写就用 DSH **设置 → 子智能体 → 模型选择** 里勾的；两样都没有，总管就不能挑。你在看板上仍可以给任何会话换模型。 |
+| `memberModels.allowed` | — | 总管能给成员挑的模型（`[{ provider, model, note? }]`，note 给总管看）。写了就只用这些；没写就用 DSH 侧栏 **插件** → **内置插件配置** → **子智能体** → **模型选择** 里勾的；两样都没有，总管就不能挑。你在看板上仍可以给任何会话换模型。 |
+| `pricing` | — | 模型单价（0.2.7）：`models` 是 `provider/model` → `{ input, cacheRead?, cacheWrite?, output }`，单位每百万 token；`currency` 是币种符号（默认 `¥`）。`memberModels.allowed` 里每条的 `price` 优先。缓存读 / 写没写的按输入价算（宁可算贵）。用来在 `master_sessions`、`master_models` 和看板上折算花费；没配单价的模型只计 token。 |
 | `sessionModel` | — | 插件建的所有会话都用这个模型（`{ provider, model }`）。0.2.5 起只改这些会话，不再顺带改你的全局默认模型（DSH 0.2.1 上照旧会改）。成员自己指定的模型优先。 |
 | `patrol.reviewStallMs` | `2700000` | 任务等 `master_review` 超过这么久就报出来（45 分钟；`0` 关掉）。任务挂着没答的「等你定」时不报。 |
 | `stateDir` | `$DSH_HOME/dsh-master` | 插件状态目录：SQLite 数据库、文档、备份。同一时间只能一个 DSH 用：两个 profile 同时跑 dsh-master 要配不同的 `stateDir`。别放在网络盘或同步盘上。 |
@@ -168,6 +174,7 @@ dsh plugin --profile web add link:$PWD/packages/dsh-master
 
   其他规则只对总管和成员生效。
 - **模型**：只有总管给成员挑模型、你在看板上换、或配了 `sessionModel` 时，插件才改会话的模型，而且只改那个会话，不动你的全局默认模型（DSH 0.2.1 上 `sessionModel` 照旧会改）。
+- **用量**（0.2.7）：插件只**读**项目里各个会话的记录，取出每次调用的 token 数，算花费；不改记录，也不往外发。
 - **定时任务**：每个项目总管在「自动化任务」里有一条「dsh-master 定时巡检保底」。
 - **文件**：只有插件的状态目录，和每个项目根下的 `.dsh-master/`（任务书、手册、devlog、产物）。别的地方都不碰。
 
@@ -181,7 +188,7 @@ dsh plugin --profile web add link:$PWD/packages/dsh-master
 
 ## 已知问题
 
-- **给成员单独挑模型需要 DSH 0.2.2 及以上。** DSH 0.2.1 给一个会话换模型时会顺带改掉你的全局默认模型，所以在 0.2.1 上，带 `model` 的 `master_spawn`、`master_set_model` 和看板的下拉都会在建任何东西之前拒绝，提示升级；成员都用 DSH 的默认模型。`sessionModel` 在 0.2.1 上照旧会改你的默认模型（和 0.2.4 一样）。总管的清单取自 DSH 子智能体设置时，这几个模型也就是 DSH 子智能体能用的；想分开的话，把总管的清单写进 `memberModels.allowed`。
+- **给成员单独挑模型需要 DSH 0.2.2 及以上。** DSH 0.2.1 给一个会话换模型时会顺带改掉你的全局默认模型，所以在 0.2.1 上，带 `model` 的 `master_spawn`、`master_set_model` 和看板的下拉都会在建任何东西之前拒绝，提示升级；成员都用 DSH 的默认模型。`sessionModel` 在 0.2.1 上照旧会改你的默认模型（和 0.2.4 一样）。总管的清单取自 DSH 子智能体设置（**插件** → **内置插件配置** → **子智能体** → **模型选择**）时，这几个模型也就是 DSH 子智能体能用的；想分开的话，把总管的清单写进 `memberModels.allowed`。
 - **一个状态目录同一时间只给一个 DSH 用。** 插件会给状态目录加锁。0.2.6 起，崩溃的 DSH 留下的锁会自动接管，哪怕锁里的 pid 已经被别的进程用上。另一个活着的 DSH 真占着，或者查不到持锁进程的启动时间（Windows 上别的用户的进程可能查不到）时，看板会写明谁占着、给一个「接管」按钮，`master_*` 工具也回同样的说明。只有确认没有别的 DSH 在用这个目录时才接管：两个宿主同写一个库会把它弄坏。0.2.5 及以前：停掉 DSH 后删 `$DSH_HOME/dsh-master/.lock`。
 - **DSH 里所有 `git` 命令都报 `missing config key GIT_CONFIG_KEY_0`、退出码 128。** 原因是启动 `dsh web` 的环境里带着 `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`：DSH 的 bash 沙盒会去掉 `GIT_CONFIG_KEY_*`，却把另外两个传了进去。这不是本插件引起的。绕法：启动 DSH 前先 `unset GIT_CONFIG_COUNT`（或用 `env -u GIT_CONFIG_COUNT dsh web …` 启动）。
 - **状态目录守卫只看得到命令里写出来的东西。** 命令里看得出要往插件状态目录里写的（bash 和 PowerShell 都算，也认 `workdir` 参数）会被拦；但运行时用变量拼出来的路径、bash 里先 `cd` 进去再写相对路径、自己写文件的脚本、8.3 短文件名、目录联接 / 符号链接、`subst` 映射的盘符、WSL 的 `/mnt/…` 路径、删掉**上级**目录，都看不出来。兜底是带外改动检测：插件下次写自己的文档时发现被改过，把外面的版本另存到 `drift-copies/`，巡检会报出来。删掉的文件、被改的 `master.db` / `memory.db` 救不回来。

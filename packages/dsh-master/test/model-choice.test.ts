@@ -52,7 +52,10 @@ describe('成员模型 · 总管自己挑', () => {
     s.sport.models = []
     const out = await tool(s.core, MASTER_ID, 'master_models')({}) as { source: string; models: unknown[]; hint?: string }
     expect(out).toMatchObject({ source: 'none', models: [] })
-    expect(out.hint).toMatch(/子智能体 → 模型选择/)
+    // G23：路径是 DSH 0.2.2 里真实的位置（以前写的「设置 → 子智能体」不存在）
+    expect(out.hint).toMatch(/「插件」→「内置插件配置」里的「子智能体」→「模型选择」/)
+    expect(out.hint).toMatch(/允许 Agent 为子智能体选择模型/)
+    expect(out.hint).not.toMatch(/设置 → 子智能体/)
     expect(out.hint).toMatch(/memberModels/)
   })
 
@@ -94,7 +97,7 @@ describe('成员模型 · 总管自己挑', () => {
   it('没授权任何模型 ⇒ 不能挑；报错指向宿主设置和 memberModels，不提不存在的 modelCatalog 配置', async () => {
     s.sport.models = []
     const err = await tool(s.core, MASTER_ID, 'master_spawn')({ name: 'a', cwd: tmpdir('a'), title: 'A', model: 'space-bunny' }).then(() => '', e => String(e.message))
-    expect(err).toMatch(/没有授权可挑的模型.*memberModels/s)
+    expect(err).toMatch(/没有授权总管可挑的模型.*「内置插件配置」.*memberModels/s)
     expect(err).not.toMatch(/modelCatalog/)
   })
 

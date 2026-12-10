@@ -12,6 +12,8 @@ import { bjtIso, bjtStamp, type Clock } from './time.ts'
 import { MemoryLayer, MemoryInputError, memoryTools } from 'dsh-master-devlog'
 import { execFileSync } from 'node:child_process'
 import { normClaims, conflictsWith, claimHit, rel, type Claim } from './claims.ts'
+import { HOST_MODEL_SELECTION_PATH, NO_ALLOWED_MODELS } from './model-hints.ts'
+import { perCallEstimate, summarizeUsage, mergeUsage, TYPICAL_CALL, type Price, type Usage, type UsageSummary } from './cost.ts'
 import { pausedInfo } from './pause.ts'
 
 /**
@@ -82,6 +84,12 @@ export interface SessionPort {
   currentModel(id: string): AllowedRoute | undefined
   status(id: string): LiveStatus
   lastAssistantText(id: string): Promise<string | undefined>
+  /** G23（issue #4）：这个会话按模型累计的用量（宿主记的 token）。测试用的假端口可以不实现。 */
+  usage?(id: string): Promise<Map<string, Usage>>
+  /** G23：某个模型的单价（插件配置），没配 ⇒ undefined。 */
+  priceOf?(r: AllowedRoute): Price | undefined
+  /** G23：币种符号（默认 ¥）。 */
+  currency?(): string
 }
 
 export interface JsonSchema { type: 'object'; properties: Record<string, unknown>; required: string[]; additionalProperties: false }
@@ -262,7 +270,7 @@ export class Core {
           ? schema({ name: S('小写字母开头，只含小写字母、数字、连字符，如 docs、ui'), title: S('显示名'), purpose: S('负责什么（一句话，看板「会话」里显示；可选）'), handbook: S('专题手册路径（可选）'), model: S('这个成员用哪个模型（可选）：授权清单里的 provider/model，或清单里只出现一次的模型名；见 master_models') }, ['name', 'title'])
           : schema({ name: S('小写字母开头，只含小写字母、数字、连字符，如 3d、temp'), cwd: S('执行会话的工作目录（绝对路径，必须存在）'), title: S('显示名'), purpose: S('负责什么（一句话，看板「会话」里显示；可选）'), handbook: S('专题手册路径（可选）'), model: S('这个成员用哪个模型（可选）：授权清单里的 provider/model，或清单里只出现一次的模型名；见 master_models') }, ['name', 'cwd', 'title']),
         run: (a, caller) => this.spawn(obj(a), caller) },
-      { name: 'master_models', description: '列出能给成员挑的模型（授权清单：插件配置 memberModels.allowed，没写就用 DSH「设置 → 子智能体 → 模型选择」里勾的）。给成员指定模型前先看这里；available=false 的现在用不了。',
+      { name: 'master_models', description: `列出能给成员挑的模型（授权清单：插件配置 memberModels.allowed，没写就用 DSH ${HOST_MODEL_SELECTION_PATH}里勾的）。给成员指定模型前先看这里；available=false 的现在用不了。`,
         parameters: schema({}, []), run: () => this.models() },
       { name: 'master_set_model', description: '给已有成员换模型（只能挑授权清单里的，只改这个成员，不动用户的全局默认）。成员正在跑时下一步就换，这一轮剩下的步骤也用新模型，提示缓存会掉 ⇒ 尽量在它空闲时换；换活换模型更好的做法是新建一个指定模型的成员。',
         parameters: schema({ name: S('执行会话 ID 或名字'), model: S('授权清单里的 provider/model，或清单里只出现一次的模型名') }, ['name', 'model']),
@@ -277,8 +285,8 @@ export class Core {
       { name: 'master_send', description: '给执行会话发一条普通消息（不是派活）。同样内容重复发会被去重。',
         parameters: schema({ to: S('执行会话 ID 或名字'), text: S('消息正文'), task: S('相关任务 ID（可选）') }, ['to', 'text']),
         run: (a, caller) => this.send(obj(a), caller) },
-      { name: 'master_sessions', description: '列出花名册：每个执行会话的状态（running/idle/cold）、在途任务。',
-        parameters: schema({}, []), run: async () => ({ sessions: this.sessions() }) },
+      { name: 'master_sessions', description: '列出花名册：每个执行会话的状态（running/idle/cold）、在途任务、在用的模型，以及用量和花费（usage：调用次数、各类 token；配了单价才有 cost）；spent 是本项目合计。验收前、派大活前看一眼。',
+        parameters: schema({}, []), run: async () => this.sessionsWithUsage() },
       { name: 'master_close', description: '把执行会话从花名册关闭（之后不能再给它派活）。',
         parameters: schema({ name: S('执行会话 ID 或名字') }, ['name']), run: (a, caller) => this.close(obj(a), caller) },
       { name: 'master_review', description: '验收：通过或打回一个闸门 / 任务，结果会发给负责的执行会话。final=true 表示整个任务完成。轻任务也要用它记一笔（回报「完成」时已结案，验收通过保持完成、打回会重新打开）。',
@@ -414,11 +422,48 @@ export class Core {
     return { id, status: this.port.status(id), existed: Boolean(existed), ...(model ? { model } : {}), ...(wt ? { worktree: wt } : {}), ...(this.opts.mem ? { handbook: this.opts.mem.docs.abs(this.handbookFile(id, handbook)) } : {}) }
   }
 
-  /** master_models：授权清单 + 来源；清单空时说清楚去哪里配。 */
+  /**
+   * master_models：授权清单 + 来源；清单空时说清楚去哪里配。
+   * G23（issue #4）：配了单价的模型带 price（每百万 token）和 perCall（一次典型调用的估算），cheapest 是现在能用、配了价的里最便宜的。
+   */
   async models() {
     const r = await this.port.allowedModels()
-    return { source: r.source, models: r.models,
-      ...(r.models.length ? {} : { hint: '还没有授权可挑的模型：在 DSH「设置 → 子智能体 → 模型选择」里打开并勾几个，或在插件配置里写 memberModels.allowed（[{provider, model, note}]）。没授权时不能给成员指定模型，成员都用 DSH 的默认模型。' }) }
+    const currency = this.port.currency?.() ?? '¥'
+    const models = r.models.map(m => { const p = this.port.priceOf?.(m); return p ? { ...m, price: p, perCall: perCallEstimate(p) } : m })
+    const priced = models.filter((m): m is ModelChoice & { price: Price; perCall: number } => 'perCall' in m && m.available !== false)
+    const cheapest = priced.length ? priced.reduce((a, b) => (b.perCall < a.perCall ? b : a)) : undefined
+    return { source: r.source, models,
+      ...(r.models.length ? {} : { hint: NO_ALLOWED_MODELS }),
+      ...(r.models.length && !priced.length ? { priceHint: `这些模型都没配单价，看不出贵贱：请用户在插件配置写 pricing.models（或 memberModels.allowed 每条的 price），单位是每百万 token 的 input / cacheRead / output，币种 pricing.currency（默认 ¥）。` } : {}),
+      ...(priced.length ? { currency, perCallMeans: `perCall = 一次典型调用的估算（${TYPICAL_CALL.inputTokens / 10_000} 万没命中缓存的输入 + ${TYPICAL_CALL.cacheReadTokens / 10_000} 万缓存读取 + ${TYPICAL_CALL.outputTokens / 1_000} 千输出），只用来比贵贱`, cheapest: routeKey(cheapest!) } : {}) }
+  }
+
+  /** G23：某个会话的用量汇总（端口不支持 ⇒ undefined）。 */
+  async usageOf(id: string): Promise<{ by: Map<string, Usage>; summary: UsageSummary } | undefined> {
+    if (!this.port.usage) return undefined
+    const by = await this.port.usage(id)
+    return { by, summary: summarizeUsage(by, k => this.priceByKey(k)) }
+  }
+
+  priceByKey(key: string): Price | undefined {
+    const i = key.indexOf('/')
+    return i > 0 ? this.port.priceOf?.({ provider: key.slice(0, i), model: key.slice(i + 1) }) : undefined
+  }
+
+  /** master_sessions：花名册 + 每个会话的用量 / 花费 + 项目合计（G23，issue #4）。 */
+  async sessionsWithUsage() {
+    const list = this.sessions()
+    if (!this.port.usage) return { sessions: list }
+    const currency = this.port.currency?.() ?? '¥'
+    const all: Array<Map<string, Usage>> = []
+    const sessions = []
+    for (const s of list) {
+      const u = await this.usageOf(s.id)
+      if (u) all.push(u.by)
+      sessions.push(u && u.summary.calls ? { ...s, usage: u.summary } : s)
+    }
+    const spent = summarizeUsage(mergeUsage(all), k => this.priceByKey(k))
+    return { sessions, spent: { ...spent, currency, ...(spent.unpriced?.length ? { note: '没配单价的模型（unpriced）只计 token、不计入 cost' } : {}) } }
   }
 
   /**
@@ -428,7 +473,7 @@ export class Core {
   private async resolveModel(raw: string | undefined, caller: string): Promise<AllowedRoute | undefined> {
     if (raw === undefined) return undefined
     const { models: allowed } = await this.port.allowedModels()
-    if (!allowed.length) throw new ToolInputError('还没有授权可挑的模型：在 DSH「设置 → 子智能体 → 模型选择」里打开并勾几个，或在插件配置里写 memberModels.allowed。现在不能给成员指定模型（不写 model 就用 DSH 的默认模型）。')
+    if (!allowed.length) throw new ToolInputError(`${NO_ALLOWED_MODELS}现在不能给成员指定模型（不写 model 就用 DSH 的默认模型）。`)
     const list = allowed.map(routeKey).join('、')
     const byKey = allowed.find(c => routeKey(c) === raw)
     const byName = byKey ? [] : allowed.filter(c => c.model === raw)

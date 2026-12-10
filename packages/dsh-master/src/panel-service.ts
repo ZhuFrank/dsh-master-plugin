@@ -10,6 +10,7 @@ import type { Attribution } from './attrib.ts'
 import { findPaths } from './paths.ts'
 import { bjtIso, bjtStamp, type Clock } from './time.ts'
 import type { Doing } from './status-bar.ts'
+import { summarizeUsage, mergeUsage, type Usage, type UsageSummary } from './cost.ts'
 
 export interface ContentPart { type: 'text'; text: string }
 export interface TurnText { turn: number; seqStart: number; seqEnd: number | null; ended: boolean; parts: Array<{ role: 'user' | 'assistant' | 'relay'; text: string; seq: number }> }
@@ -257,7 +258,24 @@ export class PanelService {
     try { catalog = await this.core.port.catalogModels() } catch (e) { error = String((e as Error)?.message ?? e) }
     const models = catalog.map(c => ({ key: routeKey(c), label: `${c.name ?? c.model}${c.providerName ? ` · ${c.providerName}` : ` · ${c.provider}`}`, allowed: keys.has(routeKey(c)) }))
       .sort((a, b) => Number(b.allowed) - Number(a.allowed))
-    return { supported, source: allowed.source, models, ...(error ? { error } : {}) }
+    return { supported, source: allowed.source, models, allowed: allowed.models, ...(error ? { error } : {}) }
+  }
+
+  /**
+   * G23（issue #4）：看板「会话与模型」页和顶部合计用的用量 / 花费。每个会话按增量读（读过的不重读），所以 30 秒拉一次没问题。
+   * 金额只算配了单价的模型；没配的只有 token（unpriced 列出来）。
+   */
+  async usageView() {
+    const currency = this.core.port.currency?.() ?? '¥'
+    const sessions: Record<string, UsageSummary> = {}
+    const all: Array<Map<string, Usage>> = []
+    for (const s of this.store.listSessions()) {
+      const u = await this.core.usageOf(s.id)
+      if (!u) return { supported: false }
+      all.push(u.by)
+      if (u.summary.calls) sessions[s.id] = u.summary
+    }
+    return { supported: true, currency, sessions, total: summarizeUsage(mergeUsage(all), k => this.core.priceByKey(k)) }
   }
 
   // ---------------- 写 ----------------

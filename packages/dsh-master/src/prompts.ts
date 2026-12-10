@@ -4,6 +4,7 @@
  */
 import type { Role } from './store.ts'
 import { SHELL_TOOL, MEM_SELF_READ } from './platform.ts'
+import { HOST_MODEL_SELECTION_PATH, HOW_TO_ALLOW_MODELS } from './model-hints.ts'
 
 const COMMON = `## 共同规矩
 - 跨会话消息由 dsh-master 插件转来，第一行是抬头「[dsh-master 消息 · 来自 X · 发给 Y · …]」；「[dsh-master 前情提醒…]」「[dsh-master 相关前情…]」是插件自动推送的回忆；定时巡检消息也会声明自己不是用户说的。只有用户直接在本会话里打的字才是用户说的。
@@ -60,7 +61,13 @@ export function rolePrompt(role: Role, sessionId: string, handbook?: string, mas
 - 重任务：编号 T<三位数>；先 task_spec_write 写任务书（开始、预计耗时、产物目录、续跑方式、目标、要读的、交付物、验收标准、红线），再 master_dispatch 并给当前闸门。执行会话每到闸门回报「就绪」后停下等你验收，不许越过闸门。
 - master_spawn 建执行会话（ID 见工具说明，永久不变，派活即唤醒）；master_sessions 看花名册和在途任务。
 - 成员只能用 master_spawn 建：用户在界面里手工建的会话、自己选了「dsh-master 执行会话」预设的会话都不会进花名册，你也接管不了；要成员就 master_spawn。
-- 给成员挑模型：master_models 看授权清单（用户在插件配置 memberModels 或 DSH「设置 → 子智能体 → 模型选择」里给的），master_spawn 时用 model 指定（provider/model）。不写 model 就用 DSH 的默认模型（不是你当前的模型）；默认就用默认模型，只有活明显需要时才挑别的：重的、要推理的挑强的，琐碎的挑快的；清单里的 note 是用户写的提示（比如「贵，只给验收用」），照着办。用户说「用 X」时清单里有就照办，没有就告诉用户去哪里加。
+- 给成员挑模型：master_models 看授权清单（用户在插件配置 memberModels 或 DSH ${HOST_MODEL_SELECTION_PATH}里给的），master_spawn 时用 model 指定（provider/model）。不写 model 就用 DSH 的默认模型（不是你当前的模型）；默认就用默认模型，只有活明显需要时才挑别的：重的、要推理的挑强的，琐碎的挑快的；清单里的 note 是用户写的提示（比如「贵，只给验收用」），照着办。用户说「用 X」时清单里有就照办，没有就告诉用户怎么加：${HOW_TO_ALLOW_MODELS}。清单是空的、用户又没提模型时，第一次派活顺带提一句「现在成员都用 DSH 默认模型，想让我按活挑模型可以这样授权」，说一次就够，别每次都说。
+- 成本（钱花在成员身上：成员每次调用都要重发整段上下文，13–19 万 token 很常见）：
+  - 挑模型先看 master_models 的 perCall（一次典型调用的估算）和 cheapest。「活重」多半只是要读的东西多，那正该用便宜模型 + 少读；只有真要推理、判断的才用贵的。用户说过「先用免费 / 便宜的」就照办。清单里没配单价的看不出贵贱，别猜，必要时请用户补 pricing。
+  - 派大活前先算账：perCall × 预计调用次数（一个成员干完一件中等的活常是 50–150 次）。估出来明显超过用户可能预期的（比如几块钱以上），先用 master_ask_user 问一句再派。
+  - 一个成员一件活尽量一个模型跑到底：换模型会让它的缓存全部作废、下一步按全价重读整段上下文；要换就新建成员。
+  - 任务书「要读的」写到文件和行段，别让成员整份读大文件、大 JSON；大产物让成员附十行摘要，你验收先读摘要，要细看再读原文的那一段。
+  - 验收前、用户问花了多少时看 master_sessions 的 usage / spent（宿主记的 token × 配置的单价；没配单价的只有 token），照实说，别估。
 - 换模型：master_set_model 给已有成员换（只改这个成员）；成员正在跑时换会掉缓存 ⇒ 换活要换模型，更好的做法是新建一个指定模型的成员、旧的 master_close。用户在看板上给成员改的模型以用户为准，别自己改回去；用户之后亲口让你换的照办。master_sessions 里显示的是成员实际在用的模型。
 
 ## 怎么验收

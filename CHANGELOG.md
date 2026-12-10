@@ -2,6 +2,50 @@
 
 Earlier versions (0.1.0 – 0.2.3): see the notes on each [GitHub Release](https://github.com/ZhuFrank/dsh-master-plugin/releases).
 
+## 0.2.7
+
+Thanks to [nimeizina](https://github.com/nimeizina) for [issue #4](https://github.com/ZhuFrank/dsh-master-plugin/issues/4):
+a 90-minute planning task cost ¥53.84, almost all of it in members, while neither the master nor the user could see a
+price or a running total. The report came with per-session data and a proposed fix, which this release follows.
+
+### Added
+- **What it costs is visible** ([#4](https://github.com/ZhuFrank/dsh-master-plugin/issues/4)). DSH records the tokens of
+  every call (uncached input, cache reads, cache writes, output) but no prices. New setting `pricing` (per million tokens,
+  `currency` default `¥`), or a `price` on each entry of `memberModels.allowed`:
+  - `master_sessions` gives each session's `usage` (calls, tokens, and `cost` for models with a price) and a project total
+    `spent`. Models without a price are listed in `unpriced` and count tokens only.
+  - `master_models` gives each priced model `perCall` (an estimate for a typical call: 20k uncached input + 130k cache
+    reads + 2k output, from the numbers in #4) and names the `cheapest` usable one.
+  - The board shows "spent about ¥…" at the top and a usage line on every card in **Sessions & models**, plus the total.
+  - Usage is read from the session records incrementally (only new entries each time), read-only.
+  - The master's instructions gained a cost section: compare `perCall` before picking (a "heavy" task usually just means a
+    lot to read, which is a job for a cheap model), estimate before a big assignment and ask the user first if it looks
+    expensive, keep one model per member and task (switching throws the cache away), point members at line ranges instead
+    of whole files, and report the real numbers from `master_sessions`.
+- Not in this release: a hard budget per task (the optional fourth point of #4).
+
+### Fixed (correction)
+- **The place to allow models for the master was written wrong.** 0.2.5 and 0.2.6 said "DSH **Settings → Subagent →
+  model selection**" in the README, this changelog, the master's instructions, the `master_models` hint and its error
+  message. DSH 0.2.2 has no such place. It is in the sidebar under **Plugins** → **Built-in plugin settings** →
+  **Subagent** → **Model selection**: turn on "Allow agents to choose models for Subagents", tick at least one model and
+  save. All of those texts now say so (one shared text, pinned by a test). The 0.2.5 entry below is left as written.
+
+### Changed
+- **Each member's model is on the board's front page.** The member chips at the top of the board now show the model each
+  member really uses, as a drop-down: pick another one to switch that session only. Before, the drop-down was only in the
+  Sessions view, which was easy to miss.
+- **"Sessions" (会话) is now "Sessions & models" (会话与模型)** and works like the other view buttons: clicking it again keeps you there
+  (it used to toggle back to the task list). Go back with **Last 7 days** (近 7 天).
+- **The Sessions & models view says what the master may pick.** A line at the top lists the models the master may give
+  members and where the list comes from (plugin setting or DSH's subagent setting, which also limits DSH subagents). With
+  no list it says what that means (members use DSH's default model; you can still switch any session) and how to allow
+  some.
+- **Opening a project tells the master the model situation and to wait.** The opening notice now lists the models the
+  master may pick, or explains how to allow some; the master mentions it once at the first assignment if the list is
+  empty. It also asks the master to only introduce itself in that first turn and wait for your task, instead of creating
+  members or starting on files already in the folder.
+
 ## 0.2.6
 
 Thanks to [specteryang](https://github.com/specteryang) for reporting the problem below in
@@ -113,6 +157,36 @@ the model picker in DSH uses) is avoided on purpose: it also saves the choice as
 # 更新记录
 
 更早的版本（0.1.0 – 0.2.3）：见各个 [GitHub Release](https://github.com/ZhuFrank/dsh-master-plugin/releases) 的说明。
+
+## 0.2.7
+
+感谢 [nimeizina](https://github.com/nimeizina) 提的 [issue #4](https://github.com/ZhuFrank/dsh-master-plugin/issues/4)：
+一个 90 分钟的方案任务花了 ¥53.84，几乎全花在成员身上，而总管和用户都看不到价格，也看不到累计。报告里附了每个会话的数据和改法，这一版照着做了。
+
+### 新增
+- **花了多少钱看得见**（[#4](https://github.com/ZhuFrank/dsh-master-plugin/issues/4)）。DSH 记下每次调用的 token（没命中缓存的输入、缓存读、缓存写、输出），但没有价格。新配置
+  `pricing`（每百万 token，`currency` 默认 `¥`），或者在 `memberModels.allowed` 每条里写 `price`：
+  - `master_sessions` 给每个会话的 `usage`（调用次数、各类 token，配了价的模型还有 `cost`）和项目合计 `spent`。没配价的模型列在 `unpriced` 里，只计 token。
+  - `master_models` 给配了价的模型 `perCall`（一次典型调用的估算：2 万没命中缓存的输入 + 13 万缓存读 + 2 千输出，取自 #4 的数据），并给出现在能用的里最便宜的 `cheapest`。
+  - 看板顶上显示「已花约 ¥…」，「会话与模型」页每张卡片一行用量，外加项目合计。
+  - 用量从会话记录里按增量读（每次只读新增的），只读不写。
+  - 总管守则加了「成本」一节：挑模型先比 `perCall`（「活重」多半只是要读的多，正该用便宜模型）；派大活先算账，估出来贵就先问用户；一个成员一件活一个模型跑到底（换模型缓存全作废）；让成员读到行段而不是整个文件；花了多少照 `master_sessions` 的数说。
+- 这一版没做：按任务设预算硬上限（#4 里可选的第 4 条）。
+
+### 更正
+- **授权总管挑模型的位置写错了。** 0.2.5、0.2.6 在 README、本更新记录、总管守则、`master_models` 的提示和报错里都写「DSH
+  **设置 → 子智能体 → 模型选择**」，DSH 0.2.2 里没有这个位置。实际在侧栏 **插件** → **内置插件配置** → **子智能体** →
+  **模型选择**：打开「允许 Agent 为子智能体选择模型」，至少勾一个，点保存。这些地方现在都改成这个位置（只写一份，单测钉住）。
+  下面 0.2.5 的条目保留原样。
+
+### 改了
+- **每个成员在用的模型放到了看板首页。** 看板顶部的成员小卡旁边直接显示它在用的模型，是个下拉：选别的就换，只改这个会话。
+  以前下拉只在「会话」页里，很难找到。
+- **「会话」改名「会话与模型」**，和其他视图按钮一样：再点一次还停在这页（以前会切回任务列表）。回任务列表点「近 7 天」。
+- **「会话与模型」页顶上写着总管能挑哪些模型。** 列出总管能给成员挑的模型和来源（插件配置，或 DSH 子智能体设置；后者也会限制
+  DSH 子智能体自己选模型）。没有清单时说明这意味着什么（成员都用 DSH 默认模型；你照样能给任何会话换），以及怎么开。
+- **开张时告诉总管模型情况，并让它先等派活。** 开张通知里列出总管能挑的模型，没有就说明怎么开；清单为空时，总管第一次派活提一次。
+  通知还要求总管开张这一轮只报到、等你派活，不自己建成员，也不去处理目录里已有的文件。
 
 ## 0.2.6
 

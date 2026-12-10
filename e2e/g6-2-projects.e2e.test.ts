@@ -45,6 +45,10 @@ it('G6-2：两个项目开张，团队互不串，守卫、第二个总管、未
   // 开张通知送到了总管会话（第一轮能看到）
   await prompt('a-master', '你好'); await quiet()
   expect(sees('a-master', '这个工作区已开张为项目 alpha')).toBe(true)
+  // G23：开张通知写明这一轮只报到、等派活（T005 第 27 项），以及总管能挑的模型（沙盒没授权 ⇒ 说怎么开，位置是 0.2.2 里真实的那个）
+  expect(sees('a-master', '这一轮只向用户报到')).toBe(true)
+  expect(sees('a-master', '还没有授权总管可挑的模型')).toBe(true)
+  expect(sees('a-master', '「内置插件配置」里的「子智能体」→「模型选择」')).toBe(true)
 
   // ── 团队：各建 2 个成员（不给 cwd）；给别的 cwd 被拒 ──
   for (const [m, pj] of [['a-master', 'alpha'], ['b-master', 'beta']] as const) {

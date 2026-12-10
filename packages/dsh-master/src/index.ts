@@ -40,6 +40,8 @@ import { WaitingTracker, track, waitTitle } from './waiting.ts'
 import { MasterNowTracker } from './status-bar.ts'
 import { schedEntries, schedCreateEvery, schedDelete, normEntry } from './schedule-compat.ts'
 import { ProjectRegistry, projectPaths, memberPrefixOf, projectDotDir, findProjectRoot, gitExclude, claimOwner, type ProjectRow } from './projects.ts'
+import { HOST_MODEL_SELECTION_PATH, NO_ALLOWED_MODELS } from './model-hints.ts'
+import type { Price, PricingConfig } from './cost.ts'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export const name = 'dsh-master'
@@ -63,8 +65,10 @@ export interface Config {
   projectMemberPreset?: string
   /** 所有新建会话用的模型（旧配置）。0.2.5 起只改那个会话，不再顺带改你的全局默认模型（DSH 0.2.1 上照旧会改）。 */
   sessionModel?: { provider: string; model: string }
-  /** G20：总管能给成员挑的模型。写了就只用它；不写就用 DSH「设置 → 子智能体 → 模型选择」里勾的。note 给总管看（比如「贵，只给验收用」）。 */
-  memberModels?: { allowed?: Array<{ provider: string; model: string; note?: string }> }
+  /** G20：总管能给成员挑的模型。写了就只用它；不写就用 DSH 插件页「内置插件配置 → 子智能体 → 模型选择」里勾的（G23 更正位置）。note 给总管看（比如「贵，只给验收用」）。 */
+  memberModels?: { allowed?: Array<{ provider: string; model: string; note?: string; price?: Price }> }
+  /** G23（issue #4）：模型单价（每百万 token；币种默认 ¥）。key 是 provider/model。memberModels.allowed 里每条的 price 优先。没配的模型只显示 token、不出金额。 */
+  pricing?: PricingConfig
   rate?: { perMinute?: number; maxBytes?: number; maxAttempts?: number; backoffMs?: number }
   /** 巡检间隔（默认 10 分钟）、停滞阈值（默认 2 小时）、单轮过长阈值（默认 1 小时）。 */
   patrol?: { intervalMs?: number; stallMs?: number; longRunMs?: number; firstBackupMs?: number; waitMs?: number; rescanMs?: number; heavyStuckMs?: number; reviewStallMs?: number }
@@ -134,7 +138,7 @@ export function apply(ctx: any, config: Config = {}): void {
     return
   }
   ctx.effect(() => lock.release)
-  const ports = new DshPorts(ctx, { sessionModel: config.sessionModel, permissionPreset: config.permissionPreset ?? 'danger-full-access', memberModels: config.memberModels?.allowed }, config.faultFile)
+  const ports = new DshPorts(ctx, { sessionModel: config.sessionModel, permissionPreset: config.permissionPreset ?? 'danger-full-access', memberModels: config.memberModels?.allowed, pricing: config.pricing }, config.faultFile)
   const r = config.rate ?? {}
   const deliveryOpts = {
     ...(r.perMinute ? { ratePerMinute: r.perMinute } : {}), ...(r.maxBytes ? { maxBytes: r.maxBytes } : {}),
@@ -363,8 +367,14 @@ export function apply(ctx: any, config: Config = {}): void {
     await ensureSchedule(u).catch(e => warn('schedule %s: %s', p.id, String(e)))
     // G7 ⑧：用 followup，不用 inject。inject 要等这个会话下一步才进上下文：用户选完预设没说话的话，它一直挂在收件箱里，
     // 6 小时后跟定时保底挤进同一步，让那一步不再「全是保底消息」而叫醒模型（3090 worker 11-07 07:00）。followup 会马上跑一轮。
+    // G23（0.2.7）：开张通知写清两件事。① 总管能挑哪些模型（空清单时说怎么开：以前只有总管调 master_models 才看得到，用户在界面上无从知道）；
+    // ② 这一轮只报到、等用户派活（T005 待评估第 27 项：空目录开张 6 次里 1 次自己建成员去 git init，目录里有资料时更常抢跑）
+    const allowed = await u.core.port.allowedModels().catch(() => undefined)
+    const modelLine = !allowed ? '' : allowed.models.length
+      ? `能给成员挑的模型（${allowed.source === 'config' ? '插件配置 memberModels.allowed' : `DSH ${HOST_MODEL_SELECTION_PATH}`}）：${allowed.models.map(m => `${m.name ?? m.model}（${m.provider}/${m.model}）${m.note ? `：${m.note}` : ''}`).join('；')}。`
+      : NO_ALLOWED_MODELS
     u.core.systemNotify({ key: `opened:${p.id}`, to: id, mode: 'followup', label: '开张',
-      text: `这个工作区已开张为项目 ${p.id}（项目根 ${root}）。你是这个项目的总管：成员用 master_spawn 建（ID 是 ${memberPrefixOf(p)}<名字>，工作目录固定是项目根）；任务书 / devlog / 手册在 ${path.join(projectDotDir(root), 'docs')}/（本机，${excluded ? '已写进 .git/info/exclude，不进 git' : '不在 git 仓库里'}）。` })
+      text: `这个工作区已开张为项目 ${p.id}（项目根 ${root}）。你是这个项目的总管：成员用 master_spawn 建（ID 是 ${memberPrefixOf(p)}<名字>，工作目录固定是项目根）；任务书 / devlog / 手册在 ${path.join(projectDotDir(root), 'docs')}/（本机，${excluded ? '已写进 .git/info/exclude，不进 git' : '不在 git 仓库里'}）。${modelLine}\n这一轮只向用户报到（两三句：项目已开张、你能做什么、等他派活），不要自己建成员、不要动手做事，目录里已有的文件也先别处理，等用户说要做什么。` })
     log('开张 %s（%s，总管 %s）', p.id, root, id)
     return { opened: p.id, root, master: id }
   }
@@ -726,6 +736,7 @@ ${list}
   getRoute('/api/dsh-master/sessions', async q => (await unitFor(q)).panel.sessionsView())
   // G20：看板「会话」页模型下拉（宿主目录里现在能用的 + 哪些在授权清单里 + 宿主支不支持单独换）
   getRoute('/api/dsh-master/models', async q => (await unitFor(q)).panel.modelsView())
+  getRoute('/api/dsh-master/usage', async q => (await unitFor(q)).panel.usageView())
   getRoute('/api/dsh-master/projects', () => ({ projects: projectList(), legacyMaster: legacyMode === 'off' ? null : legacy.core.masterId }))
   // 会话标题栏按钮 / 左侧入口用：这个会话是谁、归哪个总管
   getRoute('/api/dsh-master/whoami', async q => { const sid = q.get('session') ?? ''; const u = await unitForSession(sid); return { role: u.core.roleOf(sid) ?? null, master: u.core.masterId, project: u.project?.id ?? null } })
@@ -763,7 +774,7 @@ async function hostHistory(ctx: any, sid: string): Promise<unknown[]> {
       for (const e of events) {
         if (e.type === 'user/message') out.push({ type: e.type, id: e.data?.id, source: e.data?.source?.kind, text: (e.data?.content ?? []).map((c: any) => c.text ?? '').join('') })
         else if (e.type === 'assistant/message') out.push({ type: e.type, text: (e.data?.message?.content ?? []).map((c: any) => c.text ?? '').join('') })
-        else if (e.type === 'tool/call' || e.type === 'tool/result') out.push({ type: e.type, data: JSON.stringify(e.data).slice(0, 600) })
+        else if (e.type === 'tool/call' || e.type === 'tool/result') out.push({ type: e.type, data: JSON.stringify(e.data).slice(0, e.type === 'tool/result' ? 8000 : 600) }) // G23：master_sessions 带用量后结果常超 600 字（仅调试接口）
       }
       o += events.length }
   } finally { if (typeof h[Symbol.asyncDispose] === 'function') await h[Symbol.asyncDispose](); else await h.close?.() }

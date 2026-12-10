@@ -107,7 +107,7 @@ it('G5-F：补扫 / 轻任务验收 / 产物 / 横幅名字 / 窄屏按钮', asy
   await p.waitFor('手机看板', `!!document.querySelector('[data-testid=dshm-board-tools]')`, 15_000)
   const off = await p.ev<string[]>(`[...document.querySelectorAll('[data-testid=dshm-board-tools] button')].filter(b=>{const r=b.getBoundingClientRect();return r.right>innerWidth+0.5||r.left<-0.5}).map(b=>b.textContent.trim())`)
   expect(off).toEqual([])
-  expect(await p.ev(`[...document.querySelectorAll('[data-testid=dshm-board-tools] button')].some(b=>/^会话（\\d+）$/.test(b.textContent.trim()))`)).toBe(true)
+  expect(await p.ev(`[...document.querySelectorAll('[data-testid=dshm-board-tools] button')].some(b=>/^会话与模型（\\d+）$/.test(b.textContent.trim()))`)).toBe(true)
   await p.shot(path.join(OUT, '390-board-tools.png'))
   expect(await p.ev(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
   await p.close()

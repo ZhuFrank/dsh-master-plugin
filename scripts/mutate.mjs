@@ -1145,6 +1145,23 @@ const MUTATIONS = [
     find: "  if (!lock.ok) {\n", replace: "  if (!lock.ok) { throw new Error(lock.locked.message) }\n  if (false as boolean) {\n", cmd: e2eOne('g21-lock'), build: true },
   { id: 'g21-no-reenter', what: '（G21）同一进程（热替换）不再重入', file: GP('lock.ts'),
     find: "      if (owner.pid === pid) return { ok: true, release: () => release(file, pid) } // 同一进程（热替换）重入\n", replace: "", cmd: g20u('g21-lock')('热替换') },
+  // G23（0.2.7，issue #4）成本：改坏单价 / 折算 / 来源优先级，单测必须红
+  { id: 'g23-cache-read-price', what: '（G23）缓存读 token 按输入价算（忽略配置的 cacheRead 单价）', file: GP('cost.ts'),
+    find: "u.cacheReadTokens * (p.cacheRead ?? p.input)", replace: "u.cacheReadTokens * p.input", cmd: g20u('g23-cost')('成本') },
+  { id: 'g23-per-million', what: '（G23）单价单位错（每千 token 而不是每百万）', file: GP('cost.ts'),
+    find: "u.outputTokens * p.output) / 1e6", replace: "u.outputTokens * p.output) / 1e3", cmd: g20u('g23-cost')('成本') },
+  { id: 'g23-output-price', what: '（G23）输出按输入价算', file: GP('cost.ts'),
+    find: "u.outputTokens * p.output) / 1e6", replace: "u.outputTokens * p.input) / 1e6", cmd: g20u('g23-cost')('成本') },
+  { id: 'g23-price-order', what: '（G23）pricing.models 盖过 memberModels 里每条的 price', file: GP('dsh-port.ts'),
+    find: "return validPrice(m?.price) ?? validPrice(this.opts.pricing?.models?.[routeKey(r)])", replace: "return validPrice(this.opts.pricing?.models?.[routeKey(r)]) ?? validPrice(m?.price)", cmd: g20u('g23-cost')('单价') },
+  { id: 'g23-unpriced-hidden', what: '（G23）没配单价的模型不列进 unpriced（看着像全算进了金额）', file: GP('cost.ts'),
+    find: "else { unpriced.push(model); rows.push({ model, ...u }) }", replace: "else { rows.push({ model, ...u }) }", cmd: g20u('g23-cost')('成本') },
+  { id: 'g23-reread', what: '（G23）用量每次从头读（重复累计）', file: GP('dsh-port.ts'),
+    find: "cur.offset = await readEventsFrom(this.ctx, id, cur.offset, e => {", replace: "cur.offset = await readEventsFrom(this.ctx, id, 0, e => {", cmd: g20u('g23-cost')('只读新增') },
+  { id: 'g23-cheapest-unavailable', what: '（G23）cheapest 不排除现在用不了的模型', file: GP('core.ts'),
+    find: "'perCall' in m && m.available !== false)", replace: "'perCall' in m)", cmd: g20u('g23-cost')('cheapest') },
+  { id: 'g23-old-path', what: '（G23）授权模型的位置写回旧的「设置 → 子智能体」', file: GP('model-hints.ts'),
+    find: "export const HOST_MODEL_SELECTION_PATH = '侧栏「插件」→「内置插件配置」里的「子智能体」→「模型选择」'", replace: "export const HOST_MODEL_SELECTION_PATH = 'DSH「设置 → 子智能体 → 模型选择」'", cmd: g20u('g23-model-hints')('位置') },
 ]
 
 const args = process.argv.slice(2)
