@@ -36,12 +36,11 @@ describe('G23 授权模型的说明', () => {
   })
 
   it('公开 README（中英）不再写旧位置；写了真实位置', () => {
-    for (const f of ['README.md', 'README.zh-CN.md']) {
-      const t = fs.readFileSync(path.join(repo, 'public', f), 'utf8')
-      expect(OLD.test(t), f).toBe(false)
-    }
-    expect(fs.readFileSync(path.join(repo, 'public', 'README.zh-CN.md'), 'utf8')).toContain('**插件** → **内置插件配置** → **子智能体** → **模型选择**')
-    expect(fs.readFileSync(path.join(repo, 'public', 'README.md'), 'utf8')).toContain('**Plugins** → **Built-in plugin settings** → **Subagent** → **Model selection**')
+    // 私有开发库里公开 README 在 public/ 下；导出到公开库后在仓库根目录（CI 在公开库跑）。两处都找，至少要有一处
+    const readme = (f: string) => { const p = [path.join(repo, 'public', f), path.join(repo, f)].find(x => fs.existsSync(x)); if (!p) throw new Error(`找不到 ${f}`); return fs.readFileSync(p, 'utf8') }
+    for (const f of ['README.md', 'README.zh-CN.md']) expect(OLD.test(readme(f)), f).toBe(false)
+    expect(readme('README.zh-CN.md')).toContain('**插件** → **内置插件配置** → **子智能体** → **模型选择**')
+    expect(readme('README.md')).toContain('**Plugins** → **Built-in plugin settings** → **Subagent** → **Model selection**')
   })
 
   it('总管守则：说清去哪里授权；清单空时第一次派活提一次', () => {
