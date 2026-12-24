@@ -5,7 +5,6 @@ import { Delivery } from '../src/delivery.ts'
 import { Store } from '../src/store.ts'
 import { Patrol } from '../src/patrol.ts'
 import { WaitingTracker, track } from '../src/waiting.ts'
-import { notifyItems, NotifyBatcher } from '../src/client/index.ts'
 import { tmpdir, fakeClock, FakeDeliveryPort, FakeSessionPort } from './helpers.ts'
 
 describe('G5-E ⑤ 等你点', () => {
@@ -33,15 +32,5 @@ describe('G5-E ⑤ 等你点', () => {
     const f = patrol.findings().filter(x => x.key.startsWith('waiting:'))
     expect(f).toHaveLength(1); expect(f[0]!.text).toMatch(/⏳ exec-a 等用户批准已经 11 分钟：bash（只能去那个会话里点）/)
     void MASTER_ID
-  })
-  it('浏览器通知条目里有等你点', () => {
-    expect(notifyItems({ waiting: [{ session: 's', title: '执行 S', kind: 'question', label: '选哪个？', since: '2026-11-04 2300' }] }))
-      .toEqual([{ key: 'wait:s:2026-11-04 2300', text: '⏳ 执行 S 等你回答：选哪个？', session: 's' }])
-  })
-  it('合批通知带上要跳的会话（等你点的才有）', () => {
-    const b = new NotifyBatcher(0)
-    b.feed([], 0)
-    expect(b.feed([{ key: 'task:x', text: 'x 待验收' }], 1)).toEqual({ title: '总管看板', body: 'x 待验收' })
-    expect(b.feed([{ key: 'task:y', text: 'y' }, { key: 'wait:s:1', text: '⏳ s', session: 's' }], 2)).toMatchObject({ session: 's' })
   })
 })

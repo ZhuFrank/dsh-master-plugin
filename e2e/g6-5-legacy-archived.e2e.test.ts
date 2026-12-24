@@ -81,7 +81,12 @@ it('G6-5：旧单元存档后只读、不投递不提醒；项目单元照常', 
   await run('master', '你好 SID=master LEGACY-PING')
   const legacyReq = sb.mock.requests().slice(nBefore).find(r => r.messages.some(m => m.text.includes('LEGACY-PING')))!
   expect(legacyReq.tools.filter(t => t?.startsWith('master_'))).toEqual([])
-  expect(legacyReq.messages.some(m => m.text.includes('# 你是总管'))).toBe(false)
+  // G24：DSH 0.3.0 把会话开头的系统提示冻结，旧守则还留在开头那条里；要看的是「最后生效的」那段：
+  // 旧守则之后必须跟着插件的「已存档，原守则不再适用」（0.3 是补发的更新提醒；0.2 每轮重建，旧守则根本不在）
+  const lastAt = (needle: string) => legacyReq.messages.map((m, i) => (m.text.includes(needle) ? i : -1)).reduce((a, b) => Math.max(a, b), -1)
+  const roleAt = lastAt('# 你是总管'), retiredAt = lastAt('# dsh-master：这个会话属于已存档的旧单元')
+  expect(retiredAt, '旧单元会话里要有「原守则不再适用」那段').toBeGreaterThanOrEqual(0)
+  expect(roleAt < retiredAt, `旧总管守则（第 ${roleAt} 条）后面要有存档说明（第 ${retiredAt} 条）`).toBe(true)
   const n1 = sb.mock.requests().length
   await run('exec-w', '随便说一句 SID=exec-w LEGACY-W-PING')
   await sleep(4000); await quiet()

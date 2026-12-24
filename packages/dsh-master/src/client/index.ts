@@ -8,9 +8,10 @@
  */
 import * as React from 'react'
 import { findPaths } from '../paths.ts'
-import { NEEDS_YOU, needsYou, stateLabel, listGroups, orphanAsks, matchTasks, filterOptions } from '../board-groups.ts'
+import { NEEDS_YOU, needsYou, needYouCount, stateLabel, listGroups, orphanAsks, matchTasks, filterOptions } from '../board-groups.ts'
 import { HOST_MODEL_SELECTION_PATH } from '../model-hints.ts'
 import { money, tokens, usageText } from '../cost.ts'
+import { Notifier, browserEnv, notifyLabel, NOTIFY_BLOCKED, type AttentionItem } from './notify.ts'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const h = React.createElement
@@ -23,7 +24,7 @@ const TAB_ID = 'dsh-master-board'
 /** 旧单元的总管 ID；项目单元的总管从 state 里来（BoardCtx）。只在拿不到上下文时兜底。 */
 const LEGACY_MASTER = 'master'
 /** G6-3 看板上下文：当前会话、这个单元的总管、闸门 / Q 编号表。看板组件树里都用它，不再写死 master。 */
-export interface BoardContext { sid?: string; master: string; project?: { id: string; root: string } | null; gateIndex: Record<string, any>; askIndex: Record<string, any>; readonly?: boolean }
+export interface BoardContext { sid?: string; master: string; project?: { id: string; root: string } | null; gateIndex: Record<string, any>; askIndex: Record<string, any>; readonly?: boolean; stopped?: boolean }
 const BoardCtx = React.createContext<BoardContext>({ master: LEGACY_MASTER, gateIndex: {}, askIndex: {} })
 const useBoard = () => React.useContext(BoardCtx)
 /** 看板接口都带上当前会话（服务端按它选单元：项目 / 旧单元）。 */
@@ -134,7 +135,7 @@ export function linkRefs(text: string, idx: { gateIndex: Record<string, any>; as
 }
 export function refTitle(ref: Ref, idx: { gateIndex: Record<string, any>; askIndex: Record<string, any> }): string {
   if (ref.kind === 'gate') { const g = idx.gateIndex[ref.task]?.gates?.[ref.gate]; return g ? `${ref.task}·${ref.gate} · ${g.title}（${g.status}）` : `${ref.task}·${ref.gate}` }
-  const a = idx.askIndex[ref.code]; return a ? `${ref.code} · ${a.question}（${a.state === 'answered' ? '已定' : '待定'}）` : ref.code
+  const a = idx.askIndex[ref.code]; return a ? `${ref.code} · ${a.question}（${a.state === 'answered' ? askOutcome(a) : '待定'}）` : ref.code
 }
 /** 卡片位置：按被点的那个标签定位（键盘触发、脚本触发的点击没有鼠标坐标）。 */
 const at = (e: any) => { const r = e?.currentTarget?.getBoundingClientRect?.(); return r ? { x: r.left + 8, y: r.bottom - 6 } : { x: e?.clientX ?? 40, y: e?.clientY ?? 120 } }
@@ -196,41 +197,12 @@ function RefCard({ sessions }: { sessions: any[] }) {
   return h('div', { className: 'dshm-card', 'data-testid': 'dshm-ref-card', role: 'dialog', style },
     h('div', { className: 'dshm-card-h' }, h('b', null, ref.code), ' ', a.question),
     h('div', { className: 'dshm-meta' }, `任务 ${a.task} · 提出于 ${showTime(a.at)}`),
-    h('div', { style: { marginTop: 4 } }, a.state === 'answered' ? h('span', null, h('span', { className: 'dshm-chip ok' }, '已定'), ` ${a.answer ?? ''}`) : h('span', { className: 'dshm-chip wait' }, '待定')),
+    h('div', { style: { marginTop: 4 } }, a.state === 'answered' ? h('span', null, h('span', { className: `dshm-chip ${['withdrawn', 'replaced'].includes(a.closedBy) ? 'mute' : 'ok'}` }, a.closedBy === 'withdrawn' ? '撤回' : a.closedBy === 'replaced' ? '作废' : '已定'), ` ${askOutcome(a)}`) : h('span', { className: 'dshm-chip wait' }, '待定')),
     h('div', { style: { marginTop: 6 } }, h('button', { className: 'dshm-link', onClick: () => { setCard(null); setNav({ view: 'task', task: a.task }) } }, `看任务 ${a.task} ↗`)))
 }
 
-// ---------------- 浏览器通知（可选，60 秒内合并成一条）----------------
-/** session：点通知要跳到的会话（等你点的条目才有）。 */
-export interface NotifyItem { key: string; text: string; session?: string }
-export interface NotifyMsg { title: string; body: string; session?: string }
-/** 第一次看到的一批只当基线、不通知；之后新出现的条目攒起来，距上次通知满 60 秒才发一条（合并）。 */
-export class NotifyBatcher {
-  private seen = new Set<string>(); private primed = false; private pending: NotifyItem[] = []; private lastSent = -Infinity
-  constructor(private readonly windowMs = 60_000) {}
-  feed(items: NotifyItem[], now: number): NotifyMsg | undefined {
-    for (const it of items) { if (this.seen.has(it.key)) continue; this.seen.add(it.key); if (this.primed) this.pending.push(it) }
-    this.primed = true
-    return this.flush(now)
-  }
-  flush(now: number): NotifyMsg | undefined {
-    if (!this.pending.length || now - this.lastSent < this.windowMs) return undefined
-    const list = this.pending; this.pending = []; this.lastSent = now
-    const session = list.find(x => x.session)?.session // 合并成一条时，点了跳到第一个在等你点的会话
-    return { title: list.length === 1 ? '总管看板' : `总管看板：${list.length} 件事`, body: list.slice(0, 5).map(x => x.text).join('\n') + (list.length > 5 ? `\n……还有 ${list.length - 5} 件` : ''), ...(session ? { session } : {}) }
-  }
-}
-/** 从 state 里取出「需要你看一眼」的条目。 */
-export function notifyItems(data: any): NotifyItem[] {
-  const out: NotifyItem[] = []
-  for (const a of data?.asks ?? []) out.push({ key: `ask:${a.id}`, text: `等你定 ${a.code ?? `#${a.id}`}（${a.task}）：${a.question}` })
-  for (const t of data?.tasks ?? []) if (!t.closed && NEEDS_YOU.has(t.state)) out.push({ key: `task:${t.id}:${t.state}`, text: `${t.id} ${t.state}：${t.title}` })
-  for (const w of data?.waiting ?? []) out.push({ key: `wait:${w.session}:${w.since}`, text: `⏳ ${w.title} 等你${w.kind === 'approval' ? '批准' : '回答'}：${w.label}`, session: w.session })
-  return out
-}
-
 // ---------------- 看板导航（模块内共享：@任务 小标签、每轮末尾标签都能让看板跳到某任务）----------------
-type Nav = { view: 'list' } | { view: 'task'; task: string } | { view: 'sessions' }
+type Nav = { view: 'list' } | { view: 'task'; task: string } | { view: 'sessions' } | { view: 'dream' }
 let nav: Nav = { view: 'list' }
 const navSubs = new Set<() => void>()
 const setNav = (n: Nav) => { nav = n; navSubs.forEach(f => f()) }
@@ -294,6 +266,7 @@ const CSS = `
 .dshm-tools.wrap{flex-wrap:wrap;overflow-x:visible}
 .dshm-btn{flex:none;font:inherit;font-size:12px;padding:3px 9px;min-height:28px;border:1px solid var(--dshm-line);border-radius:6px;background:transparent;color:inherit;cursor:pointer;white-space:nowrap}
 .dshm-btn:hover{background:var(--dsw-alias-interactive-bg-hover,#8882)}
+.dshm-btn:disabled{opacity:.45;cursor:default}
 .dshm-btn[aria-pressed=true]{background:var(--dshm-run);border-color:var(--dshm-run);color:#fff}
 .dshm-member{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;max-width:100%}.dshm-member-model select{max-width:220px;text-overflow:ellipsis}
 .dshm-btn.go{background:var(--dshm-ok);border-color:var(--dshm-ok);color:#fff}
@@ -325,6 +298,16 @@ const CSS = `
 .dshm-txt{overflow-wrap:anywhere;min-width:0}
 .dshm-no{color:var(--dshm-mute);font-size:11px;margin-left:4px}
 .dshm-wait{padding:6px 14px;border-bottom:1px solid var(--dshm-line);background:color-mix(in srgb,#d29922 18%,transparent)}
+.dshm-own{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center}.dshm-own input{flex:1 1 160px;min-width:0;cursor:text;white-space:normal}.dshm-touch .dshm-own input{font-size:16px}
+.dshm-dream{display:flex;flex-direction:column;gap:8px;padding:12px 14px;overflow-wrap:anywhere}.dshm-dream .dshm-ask{margin:0}.dshm-dream .dshm-acts{display:flex;flex-wrap:wrap;gap:6px}.dshm-dream select{max-width:100%}
+.dshm-dream-item{border-top:1px solid var(--dshm-line);padding:8px 0;margin-top:6px}.dshm-dream-item .dshm-link{margin-right:10px}.dshm-dream-text{white-space:pre-wrap;border-left:3px solid var(--dshm-line);padding:4px 8px;margin:6px 0}.dshm-dream-text.new{border-color:var(--dshm-ok)}
+.dshm-ask.hit{outline:2px solid var(--dshm-run);outline-offset:2px}
+.dshm-late{padding:8px 14px;border-bottom:1px solid var(--dshm-line);overflow-wrap:anywhere}
+.dshm-count{display:inline-block;min-width:16px;padding:0 5px;border-radius:8px;background:#d29922;color:#fff;font-size:11px;line-height:16px;text-align:center}
+.dshm-chosen{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;margin-top:6px;overflow-wrap:anywhere}
+.dshm-btn.rec{border-color:var(--dshm-ok)}.dshm-rec{margin-left:6px;font-size:10px;color:#fff;background:var(--dshm-ok);border-radius:6px;padding:0 5px}
+.dshm-stopped{padding:8px 14px;border-bottom:1px solid var(--dshm-line);background:color-mix(in srgb,#e5534b 20%,transparent)}.dshm-stopped.bad{background:color-mix(in srgb,#e5534b 38%,transparent)}
+.dshm-hbtn.stopped{border-color:#e5534b;color:#e5534b}
 .dshm-wait-row{display:block;width:100%;text-align:left;background:none;border:0;color:inherit;font:inherit;font-size:12px;padding:3px 0;cursor:pointer;overflow-wrap:anywhere}
 .dshm-nolink{color:var(--dsw-alias-label-link,#6ea8fe);cursor:pointer;background:none;border:0;padding:0;font:inherit}
 .dshm-ev.flash{animation:dshm-flash 1.6s ease-out}
@@ -399,30 +382,68 @@ function Md({ text, sessions, prefer, nos, onNo, curTask }: { text: string; sess
   })
 }
 
-const NOTIFY_PREF = 'dsh-master.notify'
-const readPref = () => { try { return localStorage.getItem(NOTIFY_PREF) === '1' } catch { return false } }
-const writePref = (v: boolean) => { try { localStorage.setItem(NOTIFY_PREF, v ? '1' : '0') } catch { /* 私密窗口等 */ } }
-function useNotify(data: any) {
-  const supported = typeof window !== 'undefined' && 'Notification' in window
-  const [on, setOn] = React.useState(() => supported && readPref() && (window as any).Notification.permission === 'granted')
-  const batcher = React.useRef(new NotifyBatcher())
-  // 只弹通知、不抢焦点（创建时不调 focus）；用户点了通知才切回来并跳到那个会话
-  const fire = (msg?: NotifyMsg) => {
-    if (!msg || !on) return
-    try {
-      const n = new (window as any).Notification(msg.title, { body: msg.body, tag: 'dsh-master' })
-      const sid = msg.session
-      if (sid) n.onclick = () => { try { window.focus() } catch {} ; openSessionWith(sid); try { n.close() } catch {} }
-    } catch {}
-  }
-  React.useEffect(() => { if (data) fire(batcher.current.feed(notifyItems(data), Date.now())) }, [data, on])
-  React.useEffect(() => { if (!on) return; const t = setInterval(() => fire(batcher.current.flush(Date.now())), 10_000); return () => clearInterval(t) }, [on])
-  const toggle = async () => {
-    if (!supported) return
-    if (on) { setOn(false); writePref(false); return }
-    const ok = (await (window as any).Notification.requestPermission().catch(() => 'denied')) === 'granted'; setOn(ok); writePref(ok)
-  }
-  return { on, toggle, supported }
+// ---------------- 通知（G29：常驻，见 notify.ts）----------------
+let notifier: Notifier | undefined
+const NO_NOTIFY = { on: false, supported: false, count: 0, blocked: false }
+const useNotifier = () => React.useSyncExternalStore(cb => notifier?.subscribe(cb) ?? (() => {}), () => notifier?.view ?? NO_NOTIFY)
+/** 点通知要看哪张卡片：看板拿到数据后滚过去、描边几秒；已经定了的写一句，不让人白找。 */
+let target: { ask: number; code: string } | null = null
+const targetSubs = new Set<() => void>()
+const setTarget = (t: typeof target) => { target = t; targetSubs.forEach(f => f()) }
+const useTarget = () => React.useSyncExternalStore(cb => { targetSubs.add(cb); return () => { targetSubs.delete(cb) } }, () => target)
+/** 点了通知：等你点 ⇒ 那个会话；等你定 ⇒ 那个项目看板上的卡片；任务 ⇒ 任务详情。合并成一条的，去第一件。 */
+export function openAttention(x: AttentionItem): void {
+  if (x.kind === 'wait' && x.session) { openSessionWith(x.session); return }
+  openSessionWith(x.master)
+  if (x.kind === 'ask') { setNav({ view: 'list' }); setTarget({ ask: x.ask!, code: x.code ?? '' }) }
+  setTimeout(() => openBoard(x.kind === 'task' ? x.task : undefined), 900)
+}
+
+// ---------------- G27 全部停下 / 继续 ----------------
+/** 确认框里的一行字：会停谁 / 会接着做什么（纯函数，单测直接测）。 */
+export function stopLines(p: any): string[] {
+  const names = (l: any[]) => { const n = new Map<string, number>(); for (const x of l) n.set(x.title, (n.get(x.title) ?? 0) + 1); return [...n].map(([t, k]) => k > 1 ? `${t}（${k} 个）` : t).join('、') }
+  return [
+    p.running.length ? `现在有 ${p.running.length} 个会话在干活，会马上中断：${names(p.running)}。它们手上的命令也会停。` : '现在没有会话在干活。停下以后，谁都不会再自己开工。',
+    '停着的时候一次模型都不调：总管和成员都不动，你发给它们的话也先留着。关掉 DSH 再打开还是停着，点「继续」才接着做。',
+    ...(p.others?.length ? [`只停${p.project ? `「${p.project}」` : ''}这一个项目；${p.others.map((x: string) => `「${x}」`).join('、')}照常跑。`] : []),
+    ...(p.answers ? [`你选好了、还没发出的 ${p.answers} 个答案先留着，继续以后再发；停着时也能撤回。`] : []),
+    ...(p.background ? [`有 ${p.background} 条后台命令会自己跑完，停不掉，不花模型额度。`] : []),
+    '只想让总管别自己醒过来、成员照常干，用「暂停总管」。',
+  ]
+}
+export function continueLines(p: any): string[] {
+  const out: string[] = []
+  if (p.interrupted?.length) out.push(`接着做被中断的那一轮：${p.interrupted.map((x: any) => x.title).join('、')}。`)
+  for (const w of p.waiting ?? []) out.push(`${w.title}：处理排着的 ${w.n} 条消息${w.first ? `，第一条「${w.first}」` : ''}。`)
+  for (const a of p.answers ?? []) out.push(`发出你选好的答案：${a.code}「${a.answer}」。`)
+  if (p.reminders) out.push(`补发 ${p.reminders} 个到点提醒，会叫醒总管。`)
+  if (p.heavy) out.push(`开跑排着的 ${p.heavy} 件重活。`)
+  if (!out.length) out.push('没有排着的事，继续以后谁都不会马上开工。')
+  if (p.paused) out.push('「暂停总管」还开着：定时巡检和提醒照旧不发。')
+  return out
+}
+function StopBox({ kind, sid, onClose, onDone }: { kind: 'stop' | 'continue'; sid?: string; onClose: () => void; onDone: () => void }) {
+  const [p, setP] = React.useState<any>(); const [err, setErr] = React.useState<string>(); const [busy, setBusy] = React.useState(false)
+  React.useEffect(() => { let alive = true; getJson(withSession(`/api/dsh-master/${kind}-preview`, sid)).then(v => alive && setP(v)).catch(e => alive && setErr(String(e.message ?? e))); return () => { alive = false } }, [kind, sid])
+  const go = async () => { setBusy(true); setErr(undefined); try { await postJson(withSession('/api/dsh-master/action', sid), { action: `${kind}-all` }); onDone(); onClose() } catch (e: any) { setErr(e.message) } finally { setBusy(false) } }
+  return h('div', { className: 'dshm-ask', 'data-testid': `dshm-${kind}-box`, role: 'dialog', 'aria-label': kind === 'stop' ? '全部停下' : '继续' },
+    h('b', null, kind === 'stop' ? '全部停下？' : '继续以后会：'),
+    p ? h('ul', { style: { margin: '6px 0 0', paddingLeft: 18 } }, ...(kind === 'stop' ? stopLines(p) : continueLines(p)).map((x, i) => h('li', { key: i }, x))) : !err && h('div', { className: 'dshm-meta' }, '读取中…'),
+    h('div', { className: 'dshm-acts' },
+      // 预览读不出来也能停：停下是止损用的，不能被一个读接口卡住；继续则要先看得到会做什么
+      h('button', { className: `dshm-btn ${kind === 'stop' ? 'no' : 'go'}`, 'data-testid': `dshm-${kind}-go`, disabled: busy || (kind === 'continue' && !p), onClick: go }, busy ? (kind === 'stop' ? '正在停…' : '正在继续…') : kind === 'stop' ? '全部停下' : '继续'),
+      h('button', { className: 'dshm-btn', onClick: onClose, disabled: busy }, '算了')),
+    err && h('div', { className: 'dshm-err', style: { padding: '4px 0 0' } }, err))
+}
+/** 停着时的横幅：从几点起、排着几条；没停下来的写明是谁、为什么。 */
+function StoppedBanner({ s, now, onContinue }: { s: any; now?: string; onContinue?: (() => void) | undefined }) {
+  const stuck: any[] = s.stuck ?? []
+  return h('div', { className: `dshm-stopped${stuck.length ? ' bad' : ''}`, 'data-testid': 'dshm-stopped', role: 'status' },
+    h('div', null, h('b', null, s.stopping ? '正在停下…' : stuck.length ? `还有 ${stuck.length} 个没停下来` : '已全部停下'),
+      s.at ? ` · ${showTime(s.at, now)} 起` : '', ` · 排着 ${s.queued} 条消息`, s.background ? ` · ${s.background} 条后台命令还在跑（不花模型额度）` : ''),
+    ...stuck.map(x => h('div', { key: x.id, className: 'dshm-meta', 'data-stuck': x.id }, `${x.title}：${x.why}。不会再调模型。`)),
+    onContinue && h('button', { className: 'dshm-btn go', 'data-testid': 'dshm-continue', style: { marginTop: 6 }, onClick: onContinue }, '继续…'))
 }
 
 // ---------------- 看板（右侧栏标签）----------------
@@ -437,17 +458,34 @@ function Board({ sessionId }: { sessionId?: string }) {
   const [q, setQ] = React.useState(''); const [fState, setFState] = React.useState(''); const [fOwner, setFOwner] = React.useState('')
   const viewName = archived ? 'archived' : hiddenView ? 'hidden' : 'active'
   const st = usePoll(() => getJson(withSession(`/api/dsh-master/state?view=${viewName}`, sessionId)), [viewName, sessionId])
-  const notify = useNotify(st.data)
+  const notify = useNotifier()
   const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
   const sessions: any[] = st.data?.sessions ?? []
   if (st.data?.docsRoot) docsRoot = st.data.docsRoot
   const note = useNotice()
-  const needCount = (st.data?.tasks ?? []).filter(needsYou).length
+  // G28：还没建任务的提问也在「只看等我」里显示 ⇒ 也要数进来（以前状态栏写「等你定 1」，按钮写「只看等我（0）」）
+  const needCount = needYouCount(st.data?.tasks ?? [], st.data?.asks ?? [])
+  // G29：从通知点过来 ⇒ 退出筛选，滚到那张卡片
+  const goal = useTarget(); const boardEl = React.useRef<any>(null)
+  React.useEffect(() => {
+    if (!goal || !st.data) return
+    setArchived(false); setHiddenView(false); setMine(false); setQ(''); setFState(''); setFOwner('')
+    const until = Date.now() + 6000; let done = false
+    const look = () => {
+      const el = boardEl.current?.querySelector?.(`[data-ask="${goal.ask}"]`)
+      if (el) { done = true; el.scrollIntoView({ block: 'center' }); el.classList.add('hit'); setTimeout(() => el.classList.remove('hit'), 4000) }
+      else if (Date.now() > until) { done = true; showNotice(`${goal.code} 已经定了，或者不在这里了`) }
+      if (done) { clearInterval(t); if (target === goal) setTarget(null) }
+    }
+    const t = setInterval(look, 200); look(); return () => clearInterval(t)
+  }, [goal, !!st.data])
   // G8：暂停 / 恢复项目总管（只有项目单元有；旧单元存档只读时不显示）
   const [pauseErr, setPauseErr] = React.useState<string | undefined>()
   const togglePause = async () => { setPauseErr(undefined); try { await postJson(withSession('/api/dsh-master/action', sessionId), { action: st.data?.paused ? 'resume' : 'pause' }); st.reload() } catch (e: any) { setPauseErr(e.message) } }
+  const [notifyHelp, setNotifyHelp] = React.useState(false) // G33：浏览器拦了通知，写明去哪里开
+  const [stopBox, setStopBox] = React.useState<'stop' | 'continue' | null>(null) // G27
   const master: string = st.data?.master ?? LEGACY_MASTER
-  const bctx = React.useMemo<BoardContext>(() => ({ sid: sessionId, master, project: st.data?.project ?? null, gateIndex: st.data?.gateIndex ?? {}, askIndex: st.data?.askIndex ?? {}, readonly: !!st.data?.archived }), [sessionId, st.data])
+  const bctx = React.useMemo<BoardContext>(() => ({ sid: sessionId, master, project: st.data?.project ?? null, gateIndex: st.data?.gateIndex ?? {}, askIndex: st.data?.askIndex ?? {}, readonly: !!st.data?.archived, stopped: !!st.data?.stopped }), [sessionId, st.data])
   if (st.data) lastRefs = { gateIndex: bctx.gateIndex, askIndex: bctx.askIndex }
   // 看板换了单元（切到别的项目 / 旧总管的会话）：导航是模块里共用的，停在上一个项目的任务上会显示「没有任务」⇒ 回到列表、关掉卡片
   const unitKey = st.data ? (st.data.project?.id ?? '') : undefined
@@ -456,12 +494,17 @@ function Board({ sessionId }: { sessionId?: string }) {
     if (lastUnitKey !== undefined && lastUnitKey !== unitKey) { setCard(null); if (nav.view === 'task') setNav({ view: 'list' }) }
     lastUnitKey = unitKey
   }, [unitKey])
-  return h(BoardCtx.Provider, { value: bctx }, h('div', { className: `dshm${touch ? ' dshm-touch' : ''}`, 'data-testid': 'dsh-master-board', ...(st.data?.project ? { 'data-project': st.data.project.id } : {}) },
+  return h(BoardCtx.Provider, { value: bctx }, h('div', { ref: boardEl, className: `dshm${touch ? ' dshm-touch' : ''}`, 'data-testid': 'dsh-master-board', ...(st.data?.project ? { 'data-project': st.data.project.id } : {}) },
     h(RefCard, { sessions }),
     // G6-3：这个工作区还没开张（已经有别的项目开张了才提示）
     st.data?.notOpened && h('div', { className: 'dshm-wait', 'data-testid': 'dshm-not-opened' },
       h('div', null, '这个工作区还没开张：在这个工作区新建会话，预设选「dsh-master 总管」，就会开张成一个项目。下面是旧的看板。'),
       (st.data.projects ?? []).length > 0 && h('div', { style: { marginTop: 4 } }, '已开张的项目：', ...st.data.projects.map((p: any) => { const m = p.master; return h('button', { key: p.id, className: 'dshm-link', style: { marginLeft: 6 }, onClick: () => openSessionWith(m) }, `${p.id} ↗`) }))),
+    // G27：全部停下的横幅和两个确认框放最上面（看任务详情时也在）
+    st.data?.stopped && h(StoppedBanner, { s: st.data.stopped, now: st.data.now, onContinue: stopBox ? undefined : () => setStopBox('continue') }),
+    // G29：答案发过、还没送到的（对方会话打不开、发给总管失败）
+    ...(st.data?.undelivered ?? []).map((x: any) => h('div', { key: `late-${x.id}`, className: 'dshm-late', 'data-testid': 'dshm-late', role: 'status' }, lateText(x, !!st.data?.stopped))),
+    stopBox && h(StopBox, { key: stopBox, kind: stopBox, ...(sessionId ? { sid: sessionId } : {}), onClose: () => setStopBox(null), onDone: st.reload }),
     // G6-5：旧单元已存档 ⇒ 只读（看得到旧任务，改不了）
     st.data?.paused && h('div', { className: 'dshm-wait', 'data-testid': 'dshm-paused', role: 'status' }, `项目已暂停 · ${showTime(st.data.paused.at)}${st.data.paused.by === 'user' ? '' : ` · ${st.data.paused.by} 暂停的`}${st.data.paused.reason ? ` · ${st.data.paused.reason}` : ''}：不跑定时巡检，成员一轮结束没回报也不提醒总管；你直接找总管照常干活。要恢复点上面的「恢复」。`),
     pauseErr && h('div', { className: 'dshm-err', role: 'alert' }, pauseErr),
@@ -487,15 +530,19 @@ function Board({ sessionId }: { sessionId?: string }) {
         h('div', { className: 'dshm-tools wrap', 'data-testid': 'dshm-board-tools', role: 'toolbar' },
           !bctx.readonly && h('button', { className: 'dshm-btn go', onClick: () => openSessionWith(master, '新任务：'), title: '打开总管会话并预填「新任务：」，标题由总管起' }, '＋ 新任务'),
           !bctx.readonly && st.data?.project && h('button', { className: 'dshm-btn', 'data-testid': 'dshm-pause', 'aria-pressed': !!st.data?.paused, onClick: togglePause, title: st.data?.paused ? '恢复：重建定时巡检保底，提醒照常' : '暂停：删掉定时巡检保底、成员一轮结束不提醒总管；总管的工具和派活照常' }, st.data?.paused ? '恢复' : '暂停总管'),
+          !bctx.readonly && st.data?.project && !st.data?.stopped && h('button', { className: 'dshm-btn no', 'data-testid': 'dshm-stop', onClick: () => setStopBox('stop'), title: '总管和所有成员马上停下，一次模型都不调，点「继续」才接着做' }, '全部停下'),
           h('button', { className: 'dshm-btn', 'aria-pressed': n.view === 'list' && !archived && !hiddenView, onClick: () => { setArchived(false); setHiddenView(false); setNav({ view: 'list' }) } }, '近 7 天'),
           h('button', { className: 'dshm-btn', 'aria-pressed': mine, onClick: () => setMine(x => !x) }, `只看等我（${needCount}）`),
           h('button', { className: 'dshm-btn', 'aria-pressed': archived, onClick: () => { setArchived(x => !x); setHiddenView(false); setNav({ view: 'list' }) } }, '已归档'),
           h('button', { className: 'dshm-btn', 'data-testid': 'dshm-view-hidden', 'aria-pressed': hiddenView, onClick: () => { setHiddenView(x => !x); setArchived(false); setNav({ view: 'list' }) } }, `已收起（${st.data?.hiddenCount ?? 0}）`),
           // G23：以前是开关（再点一下切回任务列表），名字也看不出模型在这页 ⇒ 改成和「近 7 天」一样的分页：点了就停在这页，回任务列表点「近 7 天」
           h('button', { className: 'dshm-btn', 'data-testid': 'dshm-view-sessions', 'aria-pressed': n.view === 'sessions', title: '每个会话的状态、手上的任务、在用的模型（可换）', onClick: () => setNav({ view: 'sessions' }) }, `会话与模型（${sessions.length}）`),
-          notify.supported && h('button', { className: 'dshm-btn', 'aria-pressed': notify.on, onClick: notify.toggle, title: '有等你定或需要你处理的任务时提醒（60 秒内合并成一条）' }, notify.on ? '通知：开' : '通知：关')),
+          // G30：开没开、有没有建议，在这个按钮上一眼看得到
+          st.data?.dream && h('button', { className: `dshm-btn${n.view !== 'dream' && (st.data.dream.off || st.data.dream.open) ? ' no' : ''}`, 'data-testid': 'dshm-view-dream', 'aria-pressed': n.view === 'dream', title: '做梦：隔一天请模型看一遍记忆，建议合并、缩短、标过时；你点了才改', onClick: () => setNav({ view: 'dream' }) }, dreamButton(st.data.dream)),
+          notify.supported && h('button', { className: 'dshm-btn', 'data-testid': 'dshm-notify', 'aria-pressed': notify.on, onClick: () => { setNotifyHelp(x => notify.blocked && !x); void notifier?.toggle().then(() => { if (!notify.blocked && notifier?.view.blocked) setNotifyHelp(true) }) }, title: notify.blocked ? '浏览器拦了通知，点一下看怎么开' : '有等你定、等你点或需要你处理的任务时提醒，所有项目一起管（60 秒内合并成一条）。看板关着也会弹；网页全关了不会弹' }, notifyLabel(notify))),
+        notify.blocked && notifyHelp && h('div', { className: 'dshm-err', role: 'status', 'data-testid': 'dshm-notify-help' }, NOTIFY_BLOCKED),
         st.locked ? h(LockedBanner, { info: st.locked, onDone: st.reload }) : st.error && h('div', { className: 'dshm-err' }, st.error),
-        h('div', { className: 'dshm-body' }, n.view === 'sessions' ? h(SessionsList, { sessions, now: st.data?.now, unenrolled: st.data?.unenrolled ?? [], onChanged: st.reload })
+        h('div', { className: 'dshm-body' }, n.view === 'dream' ? h(DreamView, { now: st.data?.now, brief: st.data?.dream, onChanged: st.reload }) : n.view === 'sessions' ? h(SessionsList, { sessions, now: st.data?.now, unenrolled: st.data?.unenrolled ?? [], onChanged: st.reload })
           : h(React.Fragment, null, h(SearchBar, { tasks: st.data?.tasks ?? [], q, setQ, fState, setFState, fOwner, setFOwner }),
             h(TaskList, { data: st.data && (q || fState || fOwner) ? { ...st.data, tasks: matchTasks(st.data.tasks ?? [], q, { state: fState, owner: fOwner }) } : st.data, mine, archived, view: viewName, onChanged: st.reload }),
             h(Unenrolled, { list: st.data?.unenrolled ?? [], now: st.data?.now }))))))
@@ -569,12 +616,13 @@ const loadCollapsed = (): Record<string, boolean> => { try { return JSON.parse(l
 const saveCollapsed = (v: Record<string, boolean>) => { try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify(v)) } catch { /* 隐私模式等 */ } }
 
 function TaskList({ data, mine, archived, onChanged, view }: any) {
+  const goal = useTarget() // 从通知点过来时，收着的组先打开
   const tasks: any[] = data?.tasks ?? []
   const asks: any[] = data?.asks ?? []
   const [collapsed, setCollapsed] = React.useState<Record<string, boolean>>(loadCollapsed)
   // G11-3：★ Focus → 等你处理 → 最近 5 天按日期 → 更早（默认折叠）；标题点了收起 / 展开
   const groups = listGroups(tasks, { mine, archived, today: String(data?.now ?? '').slice(0, 10) })
-  const isClosed = (g: any) => collapsed[g.key] ?? g.collapsedByDefault
+  const isClosed = (g: any) => goal ? false : collapsed[g.key] ?? g.collapsedByDefault
   const toggle = (g: any) => setCollapsed(c => { const v = { ...c, [g.key]: !isClosed(g) }; saveCollapsed(v); return v })
   // G12：所属任务不在这个列表里的等你定（先问后派 / 任务被筛掉）单独放最前面，不然看不到、答不了
   const orphans = archived ? [] : orphanAsks(asks, tasks)
@@ -627,15 +675,47 @@ function TaskRow({ t, now, onChanged, view }: any) {
   }
 }
 
+/** G28：结了的提问怎么写（时间线、编号卡片共用；纯函数，单测直接测）。 */
+export function askOutcome(a: { state: string; answer: string | null; closedBy?: string | null; replacedBy?: string | null; undelivered?: boolean }): string {
+  if (a.state !== 'answered') return '还没答'
+  if (a.closedBy === 'withdrawn') return `总管撤回了${a.answer ? `：${a.answer}` : ''}`
+  if (a.closedBy === 'replaced') return `总管重新问了，看 ${a.replacedBy ?? '新的一条'}`
+  const by = a.closedBy === 'master' ? '（总管照你在对话里说的结的）' : a.closedBy === 'user' ? '（你选的）' : '' // 没记的（降回旧版期间结的）不乱写
+  return `${a.answer ?? ''}${by}${a.undelivered ? '，还没送到' : ''}`
+}
+/** G29：选了、发过、还没送到的，写清楚是哪件、为什么、什么时候再试（纯函数）。 */
+export function lateText(x: { code: string; answer: string; to: string; why: string; inMs: number }, stopped = false): string {
+  const s = Math.ceil(x.inMs / 1000)
+  return `${x.code} 你选的「${x.answer}」还没送到 ${x.to}：${x.why.slice(0, 80)}。${stopped ? '项目停着，点「继续」以后再试' : s > 60 ? `约 ${Math.round(s / 60)} 分钟后再试` : s > 0 ? `${s} 秒后再试` : '正在再试'}，不用重选。`
+}
+/** 输入法还在选词时的回车不算发送：Safari 先结束选词再给回车，isComposing 已经是 false，要看 keyCode 229。 */
+export const isSendKey = (e: { key: string; shiftKey?: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean; keyCode?: number } }): boolean =>
+  e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing && (e.nativeEvent?.keyCode ?? e.keyCode) !== 229
+
 function AskCard({ a, onChanged }: any) {
   const b = useBoard()
-  const [err, setErr] = React.useState<string>()
-  const answer = async (x: string) => { setErr(undefined); try { await postJson(withSession('/api/dsh-master/action', b.sid), { action: 'answer', ask: a.id, answer: x }); onChanged() } catch (e: any) { setErr(e.message) } }
+  const [err, setErr] = React.useState<string>(); const [busy, setBusy] = React.useState(false)
+  const [draft, setDraft] = React.useState('')
+  // G28：倒数。服务端给的是「还剩多少毫秒」，用拿到它的时刻往下数，不比两边的钟
+  const due = React.useMemo(() => a.pending ? Date.now() + a.pending.inMs : 0, [a.pending?.answer, a.pending?.inMs])
+  const [, tick] = React.useReducer((x: number) => x + 1, 0)
+  React.useEffect(() => { if (!a.pending) return; const t = setInterval(tick, 500); return () => clearInterval(t) }, [!!a.pending])
+  const act = async (body: any) => { if (busy) return undefined; setBusy(true); setErr(undefined); try { const r = await postJson(withSession('/api/dsh-master/action', b.sid), body); onChanged(); return r } catch (e: any) { setErr(e.message); onChanged() } finally { setBusy(false) } return undefined }
+  const answer = async (x: string) => { const v = x.trim(); if (v) await act({ action: 'answer', ask: a.id, answer: v }) }
+  const undo = async () => { const r = await act({ action: 'answer-undo', ask: a.id }); if (r?.undone && !(a.options ?? []).includes(r.answer)) setDraft(r.answer) } // 自己写的退回输入框，接着改
+  const left = Math.max(0, Math.ceil((due - Date.now()) / 1000))
   return h('div', { className: 'dshm-ask', 'data-ask': a.id },
     h('div', null, h('b', null, `等你定 ${a.code ?? `#${a.id}`}`), ' ', a.question),
-    !b.readonly && h('div', { className: 'dshm-acts' }, ...(a.options ?? []).map((o: string) => h('button', { key: o, className: 'dshm-btn', onClick: () => answer(o) }, o)),
-      h('button', { className: 'dshm-btn', onClick: () => openSessionWith(b.master, `@${a.task} `), title: '打开总管会话，预填 @任务，在对话里回答' }, '在对话里回答 ↗')),
-    err && h('div', { className: 'dshm-err', style: { padding: '4px 0 0' } }, err))
+    a.pending ? h('div', { className: 'dshm-chosen', 'data-testid': 'dshm-chosen', role: 'status' },
+      h('span', null, '已选「', h('b', null, a.pending.answer), '」 · ', b.stopped ? '项目停着，点「继续」以后发出' : left > 0 ? `${left} 秒后发出` : '正在发出…'),
+      !b.readonly && h('button', { className: 'dshm-btn', 'data-testid': 'dshm-ask-undo', disabled: busy, onClick: undo }, '撤回'))
+      : !b.readonly && h(React.Fragment, null,
+        h('div', { className: 'dshm-acts' }, ...(a.options ?? []).map((o: string, i: number) => h('button', { key: o, className: `dshm-btn${a.recommended === i ? ' rec' : ''}`, 'data-ask-option': i, disabled: busy, onClick: () => answer(o) }, o, a.recommended === i ? h('span', { className: 'dshm-rec' }, '推荐') : null))),
+        h('div', { className: 'dshm-own' },
+          h('input', { type: 'text', className: 'dshm-btn', 'data-testid': 'dshm-ask-own', 'aria-label': '自己写答案', placeholder: (a.options ?? []).length ? '都不合适？自己写一句' : '写你的答案', maxLength: 2000, value: draft, disabled: busy, onChange: (e: any) => setDraft(e.target.value), onKeyDown: (e: any) => { if (isSendKey(e)) { e.preventDefault(); void answer(draft) } } }),
+          h('button', { className: 'dshm-btn', 'data-testid': 'dshm-ask-send', disabled: busy || !draft.trim(), onClick: () => answer(draft) }, '就这样答'),
+          h('button', { className: 'dshm-link', onClick: () => openSessionWith(b.master, `@${a.task} `), title: '打开总管会话，预填 @任务，在对话里细说（发出去就到，不等 10 秒）' }, '去对话里说 ↗'))),
+    err && h('div', { className: 'dshm-err', 'data-testid': 'dshm-ask-err', style: { padding: '4px 0 0' } }, err))
 }
 
 const EVENT_TEXT: Record<string, (d: any, it: any) => string> = {
@@ -774,8 +854,8 @@ function TimelineItem({ it, task, sessions, now, onConfirm, nos, onNo }: any) {
     return row('message', h(React.Fragment, null, h('span', { className: 'k' }, `${who(it.from, b.master)} → ${who(it.to, b.master)}`), line(one)),
       one.length > 160 || /\n/.test(text) ? h(Md, { text, sessions, prefer: it.from, nos, onNo, curTask: task }) : null, it.to === 'user' ? b.master : it.to)
   }
-  if (it.kind === 'ask') return row('ask', h(React.Fragment, null, h('span', { className: 'k' }, `等你定 ${it.code ?? `#${it.id}`}`), it.question, it.state === 'answered' ? ` → ${it.answer}` : '（未答）'),
-    h(Md, { text: [`**问题**：${it.question}`, (it.options ?? []).length ? `**选项**：${it.options.join(' / ')}` : '', it.state === 'answered' ? `**回答**：${it.answer}` : '**还没回答**'].filter(Boolean).join('\n\n'), sessions, nos, onNo, curTask: task }))
+  if (it.kind === 'ask') return row('ask', h(React.Fragment, null, h('span', { className: 'k' }, `等你定 ${it.code ?? `#${it.id}`}`), it.question, it.state === 'answered' ? ` → ${askOutcome(it)}` : it.pending ? `（已选「${it.pending.answer}」，还没发出）` : '（未答）'),
+    h(Md, { text: [`**问题**：${it.question}`, (it.options ?? []).length ? `**选项**：${it.options.join(' / ')}` : '', it.recommended !== null && it.recommended !== undefined && it.options?.[it.recommended] ? `**总管推荐**：${it.options[it.recommended]}` : '', it.state === 'answered' ? `**结果**：${askOutcome(it)}` : '**还没回答**'].filter(Boolean).join('\n\n'), sessions, nos, onNo, curTask: task }))
   const f = EVENT_TEXT[it.type]
   if (!f) return null
   const full = eventFull(it)
@@ -790,6 +870,75 @@ function TimelineItem({ it, task, sessions, now, onConfirm, nos, onNo }: any) {
 }
 
 /** 会话视图（G6-3 对照 Claude 看板的会话弹窗补齐）：顶部一行汇总；每张卡片：名字 · 负责什么 · 状态标签；手上未结的任务（可点）；最近回报（时间 + 状态）；工作区。 */
+// ---------------- G30 做梦：整理记忆 ----------------
+export const dreamButton = (d: { on: boolean; running: boolean; open: number; off: string | null }): string => `整理记忆：${d.running ? '正在整理' : d.open ? `${d.open} 条建议` : d.on ? '开' : d.off ? '自动关了' : '关'}`
+/** 合计里含整理记忆的那部分；拿不到用量的几次写明没算上。 */
+export const dreamSpent = (u: any): string => !u?.dream ? '' : `（${u.dream.calls ? `含整理记忆 ${u.dream.calls} 次` : '含整理记忆'}${u.dream.cost !== undefined ? `，约 ${money(u.dream.cost, u.currency)}` : ''}${u.dream.maybe ? `；另有 ${u.dream.maybe} 次没成，可能已经花了，拿不到数，没算上` : ''}）`
+/** 上一次整理的一行：什么时候、谁触发、哪个模型、花了多少、结果。 */
+export function dreamLast(r: any, cost?: number, currency = '¥'): string {
+  const u = r.usage; const spent = u ? `用了 ${tokens(u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens + u.outputTokens)} token，${cost === undefined ? '没配单价，算不出钱' : `约 ${money(cost, currency)}`}` : r.maybeSpent ? '可能已经花了，但拿不到用量' : r.state === 'running' ? '' : '没花钱'
+  const n = r.report.list.length; const done = r.report.list.filter((x: any) => x.result?.done).length
+  const end = ({ running: '正在整理，一般一两分钟', failed: `没成：${r.why}`, stopped: `中断了：${r.why}`, empty: r.report.rejected.length ? '没有能用的建议' : '没有要整理的', open: `出了 ${n} 条建议，等你看`, applying: '正在改', applied: `采用了 ${done} 条`, dismissed: '建议都没要', undoing: '正在撤销', undone: `采用过，后来撤销了${r.why ? `（${r.why}）` : ''}`, replaced: '建议没处理，被后面一次替换了' } as any)[r.state] ?? r.state
+  return [r.at, r.trigger === 'auto' ? '自动' : '你点的', r.model ?? '', end, spent].filter(Boolean).join(' · ')
+}
+/** 这次给模型看什么、放不下的怎么办（截断规则写明）。 */
+export function dreamInput(x: any, lim: { chars: number; one: number }): string[] {
+  return [`会发给模型：${x.memories} 条记忆（名字、说明、正文）和最近 ${x.logs} 篇开发日志，共 ${x.chars.toLocaleString('en-US')} 字。不发对话原文。`,
+    `最多 ${(lim.chars / 10_000).toString()} 万字：记忆整条放、不截断，放不下的下次先看；日志每篇只取前面一段。`,
+    ...(x.left.length ? [`这次放不下、下次先看：${x.left.join('、')}。`] : []), ...(x.idle?.length ? [`另有 ${x.idle.length} 条以前看过、没变，这次放不下就不看了。`] : []), ...(x.tooLong.length ? [`太长、不会看（一条超过 ${lim.one.toLocaleString('en-US')} 字）：${x.tooLong.join('、')}。`] : []),
+    ...(x.protectedOnes.length ? [`不许动、只告诉它名字：${x.protectedOnes.join('、')}。`] : [])]
+}
+export const dreamTitle = (s: any): string => s.kind === 'merge' ? `合并：把 ${s.drop.join('、')} 并进 ${s.keep}` : s.kind === 'shorten' ? `缩短：${s.name}（${s.before[0]?.body.length} 字 → ${s.body.length} 字）` : `标过时：${s.name}`
+/** G32-1：一次建议把看过的一多半都标过时 ⇒ 多半是看走眼、或被记忆里混的话带偏了。写一句提醒；不多就是空的。 */
+export function dreamManyStale(r: any): string {
+  const n = r.list.filter((s: any) => s.kind === 'stale').length; const of = r.shown.memories.length
+  return n * 2 > of ? `这次建议把 ${n} 条标成过时，超过看过的一半（一共看了 ${of} 条）。先逐条看过再勾，这几条默认没勾。` : ''
+}
+/** 第 i 条勾没勾：默认勾着，标过时太多时那几条默认不勾；flip = 用户点过。改不成的不勾。 */
+export const dreamPicked = (r: any, flip: Record<number, boolean>, i: number): boolean => !r.list[i].result?.why && !(r.list[i].kind === 'stale' && !!dreamManyStale(r)) !== !!flip[i]
+function DreamCard({ card, act, busy }: { card: any; act: (b: any) => Promise<any>; busy: boolean }) {
+  const list: any[] = card.report.list
+  const [flip, setFlip] = React.useState<Record<number, boolean>>({}); const picks = list.map((_, i) => i).filter(i => dreamPicked(card.report, flip, i)); const many = dreamManyStale(card.report)
+  return h('div', { className: 'dshm-ask', 'data-testid': 'dshm-dream-card', 'data-dream': card.id },
+    h('div', null, h('b', null, `整理出 ${list.length} 条建议`), ' 勾着的才改；改之前会备份，改完能撤销。'),
+    many && h('div', { className: 'dshm-err', style: { padding: 0 }, 'data-testid': 'dshm-dream-many' }, many),
+    ...list.map((s, i) => h('div', { key: i, className: 'dshm-dream-item', 'data-dream-item': i },
+      h('label', null, h('input', { type: 'checkbox', 'data-dream-pick': i, checked: dreamPicked(card.report, flip, i), disabled: busy || !!s.result?.why, onChange: () => setFlip(x => ({ ...x, [i]: !x[i] })) }), ' ', h('b', null, dreamTitle(s))),
+      h('div', { className: 'dshm-meta' }, s.why), s.result?.why && h('div', { className: 'dshm-err', style: { padding: 0 } }, s.result.why),
+      // 纯文字的意思丢没丢代码核不出来，只能靠人看 ⇒ 合并、缩短的默认展开
+      h('details', { open: s.kind !== 'stale' }, h('summary', null, s.kind === 'stale' ? '看这条现在写的什么' : '看改之前 / 改之后'),
+        ...s.before.map((b: any) => h('div', { key: b.name, className: 'dshm-dream-text' }, h('div', { className: 'dshm-meta' }, `现在 · ${b.name} — ${b.description}`), b.body)),
+        s.kind === 'stale' ? h('div', { className: 'dshm-meta' }, '不会删：文件留着，搜得到，只是不再放进总管和成员的常驻记忆。') : h('div', { className: 'dshm-dream-text new' }, h('div', { className: 'dshm-meta' }, `改成 · ${s.kind === 'merge' ? s.keep : s.name} — ${s.description}`), s.body)),
+      h('div', null, ...s.before.map((b: any) => h('button', { key: b.name, className: 'dshm-link', disabled: busy, title: '以后整理时不看正文、也不许建议改它', onClick: () => act({ action: 'dream-protect', name: b.name, on: true }) }, `以后别动 ${b.name}`)))) ),
+    h('div', { className: 'dshm-acts' }, h('button', { className: 'dshm-btn go', 'data-testid': 'dshm-dream-apply', disabled: busy || !picks.length, onClick: () => act({ action: 'dream-apply', id: card.id, picks }) }, `采用勾着的 ${picks.length} 条`),
+      h('button', { className: 'dshm-btn', 'data-testid': 'dshm-dream-dismiss', disabled: busy, onClick: () => act({ action: 'dream-dismiss', id: card.id }) }, '都不要')))
+}
+function DreamView({ now, brief, onChanged }: any) {
+  const b = useBoard()
+  const d = usePoll(() => getJson(withSession('/api/dsh-master/dream', b.sid)), [b.sid, brief?.running, brief?.open, brief?.on]); const models = usePoll(() => getJson(withSession('/api/dsh-master/models', b.sid)), [b.sid], 60_000)
+  const [err, setErr] = React.useState<string>(); const [msg, setMsg] = React.useState<string>(); const [busy, setBusy] = React.useState(false)
+  const act = async (body: any) => { if (busy) return; setBusy(true); setErr(undefined); setMsg(undefined)
+    try { const r = await postJson(withSession('/api/dsh-master/action', b.sid), body); if (r.skipped?.length || r.done !== undefined) setMsg([`${body.action === 'dream-undo' ? '撤回了' : '改好了'} ${r.done} 条${body.action === 'dream-undo' ? '记忆' : '建议'}`, ...(r.skipped ?? []).map((x: any) => `${x.what}：${x.why}`)].join('；')) } catch (e: any) { setErr(e.message) } finally { setBusy(false); d.reload(); onChanged?.() } }
+  const v = d.data; if (!v) return h('div', { className: 'dshm-meta', style: { padding: 14 } }, d.error ?? '读取中…')
+  return h('div', { className: 'dshm-dream', 'data-testid': 'dshm-dream' },
+    h('div', { className: 'dshm-acts' },
+      !b.readonly && h('button', { className: `dshm-btn${v.on ? '' : ' go'}`, 'data-testid': 'dshm-dream-switch', 'aria-pressed': v.on, disabled: busy, onClick: () => act({ action: 'dream-switch', on: !v.on }) }, v.on ? '开着 · 点一下关掉' : '打开'),
+      !b.readonly && h('button', { className: 'dshm-btn', 'data-testid': 'dshm-dream-run', disabled: busy || !v.on || v.running, title: v.on ? '马上调一次模型' : '先打开开关', onClick: () => act({ action: 'dream-run' }) }, v.running ? '正在整理…' : '现在整理一次'),
+      h('select', { className: 'dshm-btn', 'data-testid': 'dshm-dream-model', 'aria-label': '用哪个模型', value: v.model ?? '', disabled: busy || b.readonly, onChange: (e: any) => act({ action: 'dream-model', model: e.target.value || null }) },
+        h('option', { value: '' }, '用 DSH 的默认模型'), ...(models.data?.models ?? []).map((m: any) => h('option', { key: m.key, value: m.key }, m.label)), v.model && !(models.data?.models ?? []).some((m: any) => m.key === v.model) ? h('option', { value: v.model }, `${v.model}（现在用不了）`) : null)),
+    v.off && h('div', { className: 'dshm-err', 'data-testid': 'dshm-dream-off', role: 'status', style: { padding: 0 } }, `${showTime(v.off.slice(0, 15), now)} ${v.off.slice(16)}`),
+    h('div', null, '做梦：隔一天请模型看一遍这个项目的记忆，建议把重复的合并、啰嗦的缩短、过时的标出来。它只提建议，你点了才改。会花模型的钱，默认关。'),
+    h('div', { className: 'dshm-meta', 'data-testid': 'dshm-dream-wait' }, v.on ? `下次自动整理：${v.waiting ?? '马上'}` : '关着：不会调模型。打开后满一天才会第一次自动整理；想马上看，打开后点「现在整理一次」。'),
+    h('div', { 'data-testid': 'dshm-dream-input' }, ...dreamInput(v.next, { chars: v.limits.chars, one: v.limits.one }).map(x => h('div', { className: 'dshm-meta' }, x))),
+    v.last && h('div', { 'data-testid': 'dshm-dream-last' }, `上次：${dreamLast(v.last, v.last.cost, v.currency)}`),
+    msg && h('div', { className: 'dshm-wait', 'data-testid': 'dshm-dream-msg', role: 'status' }, msg), err && h('div', { className: 'dshm-err', 'data-testid': 'dshm-dream-err', role: 'alert' }, err),
+    v.card && !b.readonly && h(DreamCard, { key: v.card.id, card: v.card, act, busy }),
+    v.undo && !b.readonly && h('div', { className: 'dshm-ask', 'data-testid': 'dshm-dream-undo-box' }, h('div', null, `${showTime(v.undo.at, now)} 那次采用了：`), h('ul', { style: { margin: '4px 0', paddingLeft: 18 } }, ...v.undo.report.list.filter((s: any) => s.result).map((s: any, i: number) => h('li', { key: i }, s.result.done ? dreamTitle(s) : `没改 — ${dreamTitle(s)}：${s.result.why}`))),
+      h('button', { className: 'dshm-btn no', 'data-testid': 'dshm-dream-undo', disabled: busy, onClick: () => act({ action: 'dream-undo', id: v.undo.id }) }, '撤销这次')),
+    v.last?.report.rejected.length ? h('details', { 'data-testid': 'dshm-dream-rejected' }, h('summary', null, `没过检查、没给你看的 ${v.last.report.rejected.length} 条`), ...v.last.report.rejected.map((x: any, i: number) => h('div', { key: i, className: 'dshm-meta' }, `${x.what}：${x.why}`))) : null,
+    v.protect.length ? h('div', { 'data-testid': 'dshm-dream-protect' }, '你说过别动的：', ...v.protect.map((n: string) => h('button', { key: n, className: 'dshm-link', disabled: busy, title: '点一下取消', onClick: () => act({ action: 'dream-protect', name: n, on: false }) }, `${n} ✕`))) : null)
+}
+
 function SessionsList({ sessions, now, unenrolled, onChanged }: any) {
   const b = useBoard()
   // G20：模型下拉的候选（宿主目录里现在能用的，授权清单里的排前面）。30 秒刷一次就够
@@ -802,7 +951,7 @@ function SessionsList({ sessions, now, unenrolled, onChanged }: any) {
   const m = sessions.find((s: any) => s.id === b.master)
   return h(React.Fragment, null,
     h(ModelsHint, { data: models.data }),
-    usage.data?.supported && usage.data.total?.calls ? h('div', { className: 'dshm-grp', 'data-testid': 'dshm-usage-total', style: { fontWeight: 'normal' } }, `本项目合计：${usageText(usage.data.total, usage.data.currency)}`) : null,
+    usage.data?.supported && usage.data.total?.calls ? h('div', { className: 'dshm-grp', 'data-testid': 'dshm-usage-total', style: { fontWeight: 'normal' } }, `本项目合计：${usageText(usage.data.total, usage.data.currency)}${dreamSpent(usage.data)}`) : null,
     h('div', { className: 'dshm-grp', 'data-testid': 'dshm-sessions-summary' }, `管辖的会话：${sessions.filter((s: any) => s.role === 'exec').length} 个 · 总管 ${m ? live(m) : '—'} · 状态取自宿主，${showTime(now, now)}${unenrolled?.length ? ` · 未入编 ${unenrolled.length}` : ''}`),
     ...sessions.map((s: any) => h('div', { key: s.id, className: 'dshm-ev', 'data-session': s.id, style: { gridTemplateColumns: 'minmax(0,1fr) auto' } },
       h('div', { className: 'dshm-txt' },
@@ -892,11 +1041,12 @@ function TurnTag({ turn, sessionId }: any) {
   React.useEffect(() => { turnSubs.add(force); return () => { turnSubs.delete(force) } }, [])
   const info = turnCache.get(sessionId)?.turns.get(n)
   React.useEffect(() => { if (!info) void loadTurns(sessionId); const t = setTimeout(() => void loadTurns(sessionId), 4000); return () => clearTimeout(t) }, [sessionId, n, !!info])
-  if (!info || (!info.primary && !info.maybe?.length)) return null
-  const main = info.primary?.task ?? info.maybe[0]
+  if (!info || (!info.primary && !info.maybe?.length && !info.also?.length)) return null
+  const main = info.primary?.task ?? info.maybe?.[0] ?? info.also[0]
   return h('button', { className: 'dshm-pill', 'data-testid': 'dshm-turntag', 'data-task': main, onClick: () => openBoard(main), title: '在右侧栏打开这个任务' },
     info.primary ? h(React.Fragment, null, `第 ${n} 轮 · 归到 `, h('b', null, info.primary.task), ` · ${info.primary.why}${info.also?.length ? ` · 也提到 ${info.also.join('、')}` : ''} ▸`)
-      : h(React.Fragment, null, `第 ${n} 轮 · 可能相关 `, h('b', null, info.maybe.join('、')), ' ▸'))
+      : info.maybe?.length ? h(React.Fragment, null, `第 ${n} 轮 · 可能相关 `, h('b', null, info.maybe.join('、')), info.also?.length ? ` · 也提到 ${info.also.join('、')}` : '', ' ▸')
+        : h(React.Fragment, null, `第 ${n} 轮 · 也提到 `, h('b', null, info.also.join('、')), ' ▸'))
 }
 const USER_REF = new RegExp(String.raw`(?<![\w./*·-])(?:(${TASK_SRC})[·\s-](${GATE_SRC})|(Q\d{4}-\d{1,3}))(?![\w*]|[.-][A-Za-z0-9])`, 'g')
 /** 用户消息里的 G / Q 标签：悬停显示标题（用最近一次看板拉到的编号表），点了打开看板并弹卡片。 */
@@ -925,7 +1075,16 @@ function HeaderButton({ sessionId }: any) {
     }).catch(() => {})
     return () => { alive = false; clearTimeout(t) }
   }, [sessionId])
-  return h('button', { className: 'dshm-hbtn', 'data-testid': 'dshm-header-board', onClick: () => openBoard(), title: '在右侧栏打开总管看板' }, '总管看板')
+  // G27：停着的时候，在哪个会话里都看得到「已全部停下」——不然发了话没人理，不知道为什么
+  const [stopped, setStopped] = React.useState(false)
+  React.useEffect(() => {
+    if (!sessionId) return
+    let alive = true
+    const look = () => getJson(withSession('/api/dsh-master/whoami', sessionId)).then((v: any) => { if (alive) setStopped(!!v?.stopped) }).catch(() => {})
+    look(); const t = setInterval(look, 5000)
+    return () => { alive = false; clearInterval(t) }
+  }, [sessionId])
+  return h('button', { className: `dshm-hbtn${stopped ? ' stopped' : ''}`, 'data-testid': 'dshm-header-board', onClick: () => openBoard(), title: stopped ? '这个项目已全部停下：发的话先留着，在看板上点「继续」才会处理' : '在右侧栏打开总管看板' }, stopped ? '已全部停下 · 去看板' : '总管看板')
 }
 /** 左侧导航「总管看板」：没开张项目时和以前一样（打开总管会话 + 右侧栏看板）；有项目时列出来，点哪个开哪个的总管。 */
 function MainRedirect() {
@@ -962,6 +1121,23 @@ function Icon({ size }: { size?: number }) {
   const s = size ?? 20
   return h('svg', { width: s, height: s, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, 'aria-hidden': true },
     h('rect', { x: 3.5, y: 4, width: 17, height: 16, rx: 3 }), h('path', { d: 'M8 9h8M8 13h5M8 17h7' }))
+}
+
+/** 左侧入口后面的件数（所有项目）。宿主 0.3.0 起有专门的位置；0.2.x 没有 ⇒ 画在图标右上角。 */
+let trailing = 0; const trailSubs = new Set<() => void>()
+function Trailing({ wide }: { wide?: boolean }) {
+  ensureStyle()
+  const n = useNotifier().count
+  React.useEffect(() => { if (!wide) return; trailing++; trailSubs.forEach(f => f()); return () => { trailing--; trailSubs.forEach(f => f()) } }, [!!wide])
+  return wide && n ? h('span', { className: 'dshm-count', 'data-testid': 'dshm-count', title: `${n} 件等你处理（所有项目）` }, n > 99 ? '99+' : n) : null
+}
+function EntryIcon({ size }: { size?: number }) {
+  ensureStyle()
+  const n = useNotifier().count
+  const has = React.useSyncExternalStore(cb => { trailSubs.add(cb); return () => { trailSubs.delete(cb) } }, () => trailing > 0)
+  if (!n || has) return h(Icon, { size })
+  return h('span', { style: { position: 'relative', display: 'inline-flex' } }, h(Icon, { size }),
+    h('span', { className: 'dshm-count', 'data-testid': 'dshm-count', style: { position: 'absolute', right: -5, top: -7, minWidth: 14, padding: '0 3px', fontSize: 9, lineHeight: '14px' } }, n > 99 ? '99+' : n))
 }
 
 // ---------------- @ 任务候选源 ----------------
@@ -1019,5 +1195,9 @@ export function apply(ctx: Ctx): void {
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({ name: 'conversation.session.header.utilities', id: 'dsh-master-board', order: -4, inject: (sessionId: string) => ({ sessionId }) }, HeaderButton))
   // 左侧导航入口
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: 'dsh-master', inject: () => ({}) }, MainRedirect))
-  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: 'dsh-master', order: 5, label: () => '总管看板' }, Icon))
+  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: 'dsh-master', order: 5, label: () => '总管看板' }, EntryIcon))
+  ctx.slots.inject('sidebar.panellist.trailing', () => ctx.slots.register({ name: 'sidebar.panellist.trailing', id: 'dsh-master' }, Trailing)) // 0.2.x 没有这个位置，这句不起作用
+  // G29：通知常驻在这里，不跟看板走
+  notifier = new Notifier(browserEnv(() => getJson('/api/dsh-master/attention'), msg => openAttention(msg.items[0]!)))
+  ctx.effect(() => { const stop = notifier!.start(); return () => { stop() } })
 }

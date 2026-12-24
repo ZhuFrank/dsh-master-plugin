@@ -41,7 +41,7 @@ describe('G14 ⑤ master_remind', () => {
       expect(s.core.toolsFor('exec-a').map(t => t.name)).not.toContain(n)
     }
   })
-  it('相对时间「2h」：没到不投；到点投一条 followup 给总管，带任务和原话；只投一次', async () => {
+  it('相对时间「2h」：没到不投；到点投一条给总管（插话，会叫醒），带任务和原话；只投一次', async () => {
     const s = await ready()
     const r: any = await s.tool(MASTER_ID, 'master_remind')({ at: '2h', text: '核一下 T021 的市场条目刷新了没有', task: 'T021' })
     expect(r).toMatchObject({ id: expect.any(Number), state: 'pending' })
@@ -49,7 +49,7 @@ describe('G14 ⑤ master_remind', () => {
     expect(toMaster(s)).toHaveLength(0)
     s.clock.advance(2 * 60_000); s.core.fireReminders(); s.core.fireReminders(); await flush()
     expect(toMaster(s)).toHaveLength(1)
-    expect(toMaster(s)[0]!.mode).toBe('followup')
+    expect(toMaster(s)[0]!.mode).toBe('steer') // G32-1
     expect(toMaster(s)[0]!.text).toMatch(/到点提醒[\s\S]*T021[\s\S]*核一下 T021 的市场条目刷新了没有/)
     expect(((await s.tool(MASTER_ID, 'master_reminders')({})) as any).reminders.map((x: any) => x.state)).toEqual(['done'])
     expect(s.panel.statusBar({ waitingCount: 0 }).nextReminder).toBeNull()

@@ -5,9 +5,9 @@
  *   0 用户在看板确认     1 @任务（引用块或手打的、存在的任务号）   2 工具调用 / 插件转来的消息带任务号
  *   3 @执行会话且它恰好 1 个在途任务（只在总管会话里算）     4 正文写了任务号（软：maybe）     5 总管 master_tag 兜底
  */
-export const LAYER = { USER: 0, AT_TASK: 1, TOOL: 2, AT_EXEC: 3, TEXT: 4, TAG: 5 } as const
+export const LAYER = { USER: 0, AT_TASK: 1, TOOL: 2, AT_EXEC: 3, TEXT: 4, TAG: 5, MERGED: 6 } as const
 export type Layer = (typeof LAYER)[keyof typeof LAYER]
-export const LAYER_LABEL: Record<number, string> = { 0: '你确认的', 1: '@任务', 2: '工具调用 / 转来的消息带任务号', 3: '@执行会话（只有这一个在途任务）', 4: '正文提到（可能相关）', 5: '总管标注' }
+export const LAYER_LABEL: Record<number, string> = { 0: '你确认的', 1: '@任务', 2: '工具调用 / 转来的消息带任务号', 3: '@执行会话（只有这一个在途任务）', 4: '正文提到（可能相关）', 5: '总管标注', 6: '干活时插进来的消息' }
 
 const TASK_ID = String.raw`(?:T\d{3,}|L\d{4}-\d+)`
 export const TASK_LINK_RE = new RegExp(String.raw`@\[([^\]\n]{1,160})\]\(dsh-master-task:(${TASK_ID})\)`, 'g')
@@ -43,14 +43,15 @@ export function rewriteTaskLinks(text: string): string { return text.replace(TAS
 /** 插件转来的消息（派活 / 回报 / 验收）头部带的任务号。 */
 export function relayTask(text: string): string | undefined { return RELAY_HEAD_RE.exec(text)?.[1] }
 
-export interface AttribRow { task: string; layer: number; reason: string }
-/** 一轮一个主任务：非 maybe 的里层级最小的；其余非 maybe 记「也提到」，maybe 单列。 */
+export interface AttribRow { task: string; layer: number; reason: string; at_ms?: number }
+/** 一轮一个主任务：非 maybe 的里层级最小的，同一层先来的；其余非 maybe 记「也提到」，maybe 单列。半路插进来的（G32-1）只算「也提到」，不当主任务。 */
 export function decideTurn(rows: AttribRow[]): { primary?: AttribRow; also: AttribRow[]; maybe: AttribRow[] } {
   const best = new Map<string, AttribRow>()
   for (const r of rows) { const b = best.get(r.task); if (!b || r.layer < b.layer) best.set(r.task, r) }
   const all = [...best.values()]
-  const hard = all.filter(r => r.layer !== LAYER.TEXT).sort((a, b) => a.layer - b.layer || a.task.localeCompare(b.task))
-  return { primary: hard[0], also: hard.slice(1), maybe: all.filter(r => r.layer === LAYER.TEXT) }
+  const hard = all.filter(r => r.layer !== LAYER.TEXT).sort((a, b) => a.layer - b.layer || (a.at_ms ?? 0) - (b.at_ms ?? 0) || a.task.localeCompare(b.task))
+  const lead = hard[0]?.layer === LAYER.MERGED ? undefined : hard[0]
+  return { ...(lead ? { primary: lead } : {}), also: lead ? hard.slice(1) : hard, maybe: all.filter(r => r.layer === LAYER.TEXT) }
 }
 
 // ---------------- 摘要 ----------------

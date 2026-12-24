@@ -20,6 +20,9 @@ export function orphanAsks<A extends { task: string }>(asks: A[], tasks: Array<{
   return asks.filter(a => !ids.has(a.task))
 }
 
+/** G28「只看等我」点进去能看到几件：等你处理的任务 + 还没建任务的提问。 */
+export const needYouCount = (tasks: BoardTask[], asks: Array<{ task: string }>): number => tasks.filter(needsYou).length + orphanAsks(asks, tasks).length
+
 /** 卡片上的状态标签：有没回答的等你定时写「等你定」；任务已结案就连结案状态一起写（「完成 · 等你定」），不让 Q 的状态顶掉任务状态。 */
 export const stateLabel = (t: BoardTask): string => t.openAsks ? (t.closed ? `${t.state} · 等你定` : '等你定') : t.state
 

@@ -35,6 +35,7 @@ export class ManagedDocs {
    */
   write(rel: string, content: string, kind: string): void {
     const p = this.abs(rel)
+    this.touch(rel)
     const row = this.db.get<{ sha256: string }>('SELECT sha256 FROM files WHERE path = ?', rel)
     const cur = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : undefined
     if (row && (cur === undefined || sha256(cur) !== row.sha256)) {
@@ -54,6 +55,21 @@ export class ManagedDocs {
     this.db.run(`INSERT INTO files(path, sha256, size, kind, written_at) VALUES(?,?,?,?,?)
       ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, size = excluded.size, kind = excluded.kind, written_at = excluded.written_at`,
       rel, sha256(content), Buffer.byteLength(content), kind, this.now())
+  }
+  /** G30：一批改动里动过的文件原来的样子（undefined = 原来没有）。批里出错时照它写回去。 */
+  private before: Map<string, string | undefined> | undefined
+  private touch(rel: string): void { if (this.before && !this.before.has(rel)) this.before.set(rel, this.readRaw(rel)) }
+  /** 原样写回（不改校验值、不另存副本）：只给批量改动回滚、开机收尾用。 */
+  putRaw(rel: string, raw: string | undefined): void {
+    const p = this.abs(rel)
+    if (raw === undefined) { fs.rmSync(p, { force: true }); return }
+    fs.mkdirSync(path.dirname(p), { recursive: true }); const tmp = `${p}.tmp-${process.pid}`; fs.writeFileSync(tmp, raw, { mode: 0o600 }); fs.renameSync(tmp, p)
+  }
+  /** 要么全成、要么全不成：fn 里写过的文件，出错时写回原样（库由外面的事务回滚）。 */
+  batch<T>(fn: () => T): T {
+    if (this.before) return fn()
+    const before = this.before = new Map()
+    try { return fn() } catch (e) { this.before = undefined; for (const [rel, raw] of before) this.putRaw(rel, raw); throw e } finally { this.before = undefined }
   }
   /** 写的时候被吸收掉的带外改动（docs/drift 日志），seq 之后的。 */
   absorbedDrift(sinceSeq: number): Array<{ seq: number; path: string; problem: string; saved: string | null }> {

@@ -25,18 +25,24 @@ const MIGRATIONS: string[] = [
    CREATE TABLE log(seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, session TEXT, type TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}');
    CREATE TRIGGER log_no_update BEFORE UPDATE ON log BEGIN SELECT RAISE(ABORT, 'log is append-only'); END;
    CREATE TRIGGER log_no_delete BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, 'log is append-only'); END;`,
+  // v2（G30 做梦）：标了过时的记忆写原因。不删行、不删文件；旧版插件不认识这一列，照常当普通记忆用
+  `ALTER TABLE memories ADD COLUMN stale TEXT;`,
 ]
 
 export class MemoryDb {
   readonly db: DatabaseSync
   private depth = 0
-  constructor(readonly file: string) {
+  /** opts.maxVersion 只给测试用：建一个停在旧版本的库（验证升级）。 */
+  constructor(readonly file: string, opts: { maxVersion?: number } = {}) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
     const fresh = !fs.existsSync(file)
     this.db = new DatabaseSync(file)
     if (fresh) fs.chmodSync(file, 0o600)
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;')
-    for (let v = this.version; v < MIGRATIONS.length; v++) this.tx(() => { this.db.exec(MIGRATIONS[v]!); this.db.exec(`PRAGMA user_version = ${v + 1}`) })
+    const target = Math.min(opts.maxVersion ?? MIGRATIONS.length, MIGRATIONS.length)
+    // 升级前先留一份完整副本（和 master.db 一样）
+    if (!fresh && this.version > 0 && this.version < target) { const bak = `${file}.pre-v${target}.bak`; if (!fs.existsSync(bak)) { this.db.exec(`VACUUM INTO '${bak.replace(/'/g, "''")}'`); fs.chmodSync(bak, 0o600) } }
+    for (let v = this.version; v < target; v++) this.tx(() => { this.db.exec(MIGRATIONS[v]!); this.db.exec(`PRAGMA user_version = ${v + 1}`) })
   }
   get version(): number { return Number((this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version) }
   tx<T>(fn: () => T): T {

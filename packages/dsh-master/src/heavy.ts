@@ -64,6 +64,8 @@ export interface HeavyOptions {
   totalGb?: () => number
   /** G14 ⑤：排第一的够不着时先跑后面够得着的（默认开；false = 严格先进先出） */
   skipAhead?: boolean
+  /** G27：返回 true ⇒ 这个会话排着的活先不开跑（项目全部停下时）；在跑的不管。 */
+  hold?: (session: string) => boolean
   guard: (command: string, cwd: string, session?: string) => string | undefined
   /** G16：start_error = 程序都没起来时的报错原文（只在内存里带给通知，不进库）。 */
   onDone: (job: HeavyJobRow & { start_error?: string }) => void
@@ -125,7 +127,7 @@ export class HeavyQueue implements HeavyRunner {
   /** 心跳：没有在跑的、内存够，就开跑下一件。 */
   tick(): void {
     if (this.running || this.store.heavyJobs('running').length) return
-    const queued = this.store.heavyJobs('queued')
+    const queued = this.store.heavyJobs('queued').filter(j => !this.opts.hold?.(j.session))
     if (!queued.length) return
     const free = this.free()
     // G14 ⑤：按顺序找第一件够得着的（排第一的够得着就一定是它）；skipAhead=false 退回严格先进先出

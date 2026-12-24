@@ -4,7 +4,9 @@
  * 守卫只能拦常见写法；兜底是受管文件的带外改动检测（dsh-master-devlog/docs.ts + 巡检）。
  */
 import path from 'node:path'
-import { normalizePwsh, lexPwsh, expandPwsh, pwshTouches, notReadOnly, pwshHeavy, pwshGitMutates, pwshSleeps, underP, normPathToken, type PathImpl } from './guard-pwsh.ts'
+import { normalizePwsh, lexPwsh, expandPwsh, pwshTouches, pwshWriteTargets, notReadOnly, pwshHeavy, pwshGitMutates, pwshSleeps, underP, normPathToken, type PathImpl } from './guard-pwsh.ts'
+
+import { toolKind } from './guard-tools.ts'
 
 export interface GuardCall { name: string; args: unknown; role?: 'master' | 'exec' | undefined; cwd?: string | undefined }
 export interface GuardConfig {
@@ -24,6 +26,10 @@ export interface GuardConfig {
    * 任何会话都不能直接读写，总管也不行（总管的活用不着 key）。读整个目录树时只拦凭据所在目录本身和它们之间的目录，不拦更上级（见 README 已知问题）。
    */
   credentialPaths?: string[]
+  /** G33-1：总管和成员能不能用自己跑程序的工具（cua_run_code 电脑操作、run_code、workflow）。默认不能；用户在插件配置里打开。 */
+  allowProgramTools?: boolean
+  /** G33-1：插件自己注册的工具名：正文里提到凭据不拦（派活、回报、写记忆本来就会说到）。 */
+  ownTools?: ReadonlySet<string>
   /** G16：路径实现（默认 node:path，跟运行平台走；单测传 path.win32 在 Mac 上测 Windows 路径）。 */
   pathImpl?: PathImpl
   /** G16：'heavy' = heavy_run 提交前的检查：不查「成员直接跑重活」和「总管等待」（重活本来就排队在后台跑）。 */
@@ -44,6 +50,7 @@ export const NO_GIT = '[dsh-master 守卫] 项目成员不提交、不动暂存�
 const GIT_MUTATE = /(?:^|[;&|({!`\n]|\b(?:then|do|else|exec|command|env|nohup|time)\s)\s*(?:\S*\/)?git\b((?:\s+(?:-C\s+\S+|-c\s+\S+|--?[\w-]+(?:=\S+)?))*)\s+(add|commit|push|pull|merge|rebase|cherry-pick|revert|reset|stash|tag|am|switch|branch\s+-[dDmM]|checkout(?!\s+--\s))\b/
 export const NO_SECRET = '[dsh-master 守卫] 实例日志目录（$DSH_HOME/logs）里有登录令牌，只有总管能读。要查日志里的东西请回报总管，由总管来看。'
 export const NO_CREDENTIAL = '[dsh-master 守卫] 这是 DSH 的凭据文件（$DSH_HOME/.credentials.yaml、.env 等，存着模型 key 和网页登录的签名密钥），任何会话都不能直接读写或整个目录打包、递归搜索，总管也不行。要看或改模型 key，请让用户到「设置 → 模型」里操作；连不上模型这类问题，把现象回报给用户。'
+export const NO_PROGRAM_TOOLS = '[dsh-master 守卫] 总管和成员默认不用自己跑程序的工具（cua_run_code 电脑操作、run_code、workflow）：守卫看不到程序里在读写什么。读写文件用 read / write / edit，跑命令用 bash / pwsh，重活用 heavy_run。确实需要（比如要操作桌面程序），请告诉用户：在插件配置里写 allowProgramTools: true 再重启 DSH（打开以后守卫管不到它们）。'
 export const USE_HEAVY_RUN = '[dsh-master 守卫] 这是重活（渲染 / 转写 / 分离音轨等），请用 heavy_run 工具排队跑：它会先看系统可用内存，同一时间只跑一件，跑完自动通知你。'
 
 function obj(v: unknown): Record<string, unknown> { return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {} }
@@ -55,7 +62,7 @@ function under(file: string, dir: string, P: PathImpl = path): boolean {
 
 /** G16（Q5）：工具参数 workdir 改的是这条命令的工作目录（DSH 的 bash / pwsh 工具都有），守卫按它算相对路径。 */
 export function effectiveCwd(call: GuardCall, env: Record<string, string | undefined>, P: PathImpl = path): string | undefined {
-  const wd = obj(call.args).workdir
+  const wd = call.name === 'terminal_open' ? obj(call.args).cwd : obj(call.args).workdir
   if (typeof wd !== 'string' || !wd.trim()) return call.cwd
   const w = call.name === 'pwsh' ? expandPwsh(wd, env, call.cwd) : expandVars(wd, env)
   return P.resolve(call.cwd ?? (P.sep === '\\' ? 'C:\\' : '/'), w)
@@ -90,13 +97,56 @@ export function bashWriteTargets(command: string, cwd: string | undefined, env: 
   return [...out]
 }
 
-/** write / edit 的目标文件。 */
-export function fileToolTarget(call: GuardCall, home?: string): string | undefined {
-  if (!FILE_TOOLS.has(call.name)) return undefined
+/**
+ * G33-1：apply_patch 的补丁正文里写到的全部路径（新增、修改、删除、移动的两头），照宿主 dsh-fs-patch 的规则取：
+ * 修改段里只认顶格的标题行（前面有空格的是上下文行），别处两头空白不算；只是内容里写着这几个字的不算。
+ */
+export function patchTargets(text: string): string[] {
+  const out: string[] = []; let updating = false
+  for (const line of text.split(/\r?\n/)) {
+    const t = updating ? line.trimEnd() : line.trim()
+    const m = /^\*\*\* (Add File|Delete File|Update File|Move to): (.*)$/.exec(t)
+    if (!m) continue
+    if (m[1] !== 'Move to') updating = m[1] === 'Update File'
+    const f = m[2]!.trim(); if (f && !out.includes(f)) out.push(f)
+  }
+  return out
+}
+const patchText = (call: GuardCall): string => { const a = obj(call.args); return call.name !== 'apply_patch' ? '' : typeof a.input === 'string' ? a.input : typeof a.patch === 'string' ? a.patch : '' }
+
+/** 改文件的工具（write / edit / apply_patch……）要写的文件，绝对路径。 */
+export function fileToolTargets(call: GuardCall, home?: string, P: PathImpl = path): string[] {
+  if (!FILE_TOOLS.has(call.name)) return []
   const args = obj(call.args)
-  const raw = args.file_path ?? args.path
-  if (typeof raw !== 'string' || !raw) return undefined
-  return path.resolve(call.cwd ?? '/', raw.startsWith('~/') && home ? path.join(home, raw.slice(2)) : raw)
+  const raws = call.name === 'apply_patch' ? patchTargets(patchText(call)) : [args.file_path ?? args.path]
+  return raws.filter((r): r is string => typeof r === 'string' && !!r).map(r => P.resolve(call.cwd ?? '/', r.startsWith('~/') && home ? P.join(home, r.slice(2)) : r))
+}
+/** 这次调用看得出要写哪些文件（认领、写前推前情用）：改文件的工具 + 命令里的写目标。命令按 workdir 算相对路径。 */
+export function writeTargets(call: GuardCall, env: Record<string, string | undefined>, P: PathImpl = path): string[] {
+  const files = fileToolTargets(call, env.HOME, P); if (files.length) return files
+  const typed = obj(call.args).text; if (call.name === 'terminal_send' && typeof typed === 'string') return writeTargets(asText(call, typed, P), env, P)
+  const command = obj(call.args).command
+  if (typeof command !== 'string') return []
+  const cwd = effectiveCwd(call, env, P)
+  return call.name === 'bash' ? bashWriteTargets(command, cwd, env, P) : call.name === 'pwsh' ? pwshWriteTargets(command, cwd, env, P) : []
+}
+/** 把一段文字当命令查里面的路径。 */
+const asText = (call: GuardCall, text: string, P: PathImpl): GuardCall => ({ ...call, name: P.sep === '\\' ? 'pwsh' : 'bash', args: { command: text } })
+/** 参数里所有的字符串（不管嵌了几层）。 */
+function allStrings(v: unknown, out: string[] = [], depth = 0): string[] {
+  if (typeof v === 'string') { if (v) out.push(v) } else if (v && typeof v === 'object' && depth < 8) for (const x of Object.values(v)) allStrings(x, out, depth + 1)
+  return out
+}
+/** 要读文件的工具（path 类）：参数名没见过也认，整个值当一个路径看。搜什么（pattern / include）不是路径。 */
+const wholePaths = (call: GuardCall): string[] => {
+  if (toolKind(call.name) !== 'path') return []
+  const { pattern: _p, include: _i, description: _d, ...rest } = obj(call.args)
+  return allStrings(rest).filter(s => s.length <= 1024 && !s.includes('\n')).map(s => s.replace(/^file:\/\//i, ''))
+}
+/** 文字里写着凭据的路径，或者直接写着凭据文件那个独特的名字（.credentials.yaml；程序里常把前半段拼出来）。 */
+const textTouchesCredential = (call: GuardCall, texts: string[], creds: string[], env: Record<string, string | undefined>, P: PathImpl, prose = true): boolean => {
+  const names = creds.map(c => P.basename(c).toLowerCase()).filter(b => b.startsWith('.') && b !== '.env')
+  return texts.some(t => names.some(n => t.toLowerCase().includes(n)) || touchesCredential(asText(call, t, P), creds, env, P, prose))
 }
 
 /** 返回拒绝原因；放行返回 undefined。 */
@@ -107,6 +157,27 @@ export function guardDecision(call: GuardCall, cfg: GuardConfig): string | undef
   const cwd = effectiveCwd(call, env, P)
   if (cfg.credentialPaths?.length && touchesCredential({ ...call, cwd }, cfg.credentialPaths, env, P)) return NO_CREDENTIAL
   if (call.role !== 'master' && cfg.secretPaths?.length && readsSecret({ ...call, cwd }, cfg.secretPaths, env, P)) return NO_SECRET
+  const kind = toolKind(call.name)
+  // 往终端里敲的字当命令查（终端可能早就 cd 到别处了，只写凭据文件名也拦）；开终端时带的命令也一样
+  if (call.name === 'terminal_send' || call.name === 'terminal_open') {
+    const text = args.text ?? args.command
+    if (call.name === 'terminal_open' && typeof args.cwd === 'string' && cwd) {
+      const hit = (cfg.allowPaths ?? []).some(a => under(cwd, a, P)) ? undefined : cfg.protectedPaths.find(p => under(cwd, p, P))
+      if (hit) return `[dsh-master 守卫] 总管状态目录里不能开终端：${cwd}（读取可以用 read 工具）`
+    }
+    if (typeof text !== 'string') return undefined
+    if (cfg.credentialPaths?.length && textTouchesCredential(call, [text], cfg.credentialPaths, env, P, false)) return NO_CREDENTIAL
+    return guardDecision({ ...asText(call, text, P), cwd }, cfg)
+  }
+  // 跑程序的、没见过的：参数里所有文字都看
+  const unknown = !kind && !cfg.ownTools?.has(call.name)
+  if (kind === 'program' || unknown) {
+    const texts = allStrings(call.args)
+    if (cfg.credentialPaths?.length && (unknown ? texts.some(t => touchesCredential(asText(call, t, P), cfg.credentialPaths!, env, P, true)) : textTouchesCredential(call, texts, cfg.credentialPaths, env, P))) return NO_CREDENTIAL
+    if (call.role !== 'master' && cfg.secretPaths?.length && texts.some(t => readsSecret(asText(call, t, P), cfg.secretPaths!, env, P))) return NO_SECRET
+    if (call.role && kind === 'program' && !cfg.allowProgramTools) return NO_PROGRAM_TOOLS
+    return undefined
+  }
   if (call.name === 'pwsh') { const r = pwshDecision(call, cfg, env, P, cwd); if (r) return r }
   if (call.name === 'bash') {
     const command = args.command
@@ -133,13 +204,26 @@ export function guardDecision(call: GuardCall, cfg: GuardConfig): string | undef
       }
     }
   }
-  const target = fileToolTarget(call, env.HOME)
-  if (target) {
-    const hit = (cfg.allowPaths ?? []).some(a => under(target, a)) ? undefined : cfg.protectedPaths.find(p => under(target, p))
+  const targets = fileToolTargets(call, env.HOME, P)
+  // 补丁里解析不出路径：正文里有受保护目录的路径就拦（宁可多拦），没有就交给宿主报格式错
+  if (!targets.length && patchText(call)) targets.push(...pathTokens(expandVars(patchText(call), env)).map(t => P.resolve(cwd ?? '/', t)))
+  for (const target of targets) {
+    const hit = (cfg.allowPaths ?? []).some(a => under(target, a, P)) ? undefined : cfg.protectedPaths.find(p => under(target, p, P))
     if (hit) return `[dsh-master 守卫] 总管状态目录只能通过 dsh-master 工具改，不能直接写：${target}`
   }
   if (call.role === 'master' && call.name === 'job_output' && args.wait === true && typeof args.timeout_ms === 'number' && args.timeout_ms > 5_000) return NO_WAIT
   return undefined
+}
+
+/**
+ * G33-1：给入口用的守卫：判断 + 这次要写哪些文件。守卫自己出错时一律拒绝这次调用、说清楚原因：
+ * 抛给宿主的话用户只看到一句看不懂的报错；当成放行就等于没有守卫。
+ */
+export function checkCall(call: GuardCall, cfg: GuardConfig, env: Record<string, string | undefined>): { reason?: string | undefined; writes: string[]; crashed?: string } {
+  try { return { reason: guardDecision(call, cfg), writes: writeTargets(call, env, cfg.pathImpl ?? path) } } catch (e) {
+    const crashed = String((e as any)?.message ?? e).replace(/\s+/g, ' ').slice(0, 200)
+    return { reason: `[dsh-master 守卫] 守卫自己出错了，这次没让跑：${crashed}。这是插件的毛病，不是你的用法不对；换个写法再试一次，还不行就把这句话原样告诉用户。`, writes: [], crashed }
+  }
 }
 
 const protectedMsg = (hit: string) => `[dsh-master 守卫] 总管状态目录只能通过 dsh-master 工具改，不能用命令直接写：${hit}（读取可以用 read 工具）`
@@ -193,6 +277,8 @@ function readsSecret(call: GuardCall, secret: string[], env: Record<string, stri
     const v = args[k]
     for (const x of Array.isArray(v) ? v : [v]) if (typeof x === 'string' && x) vals.push(x)
   }
+  const inPatch = patchTargets(patchText(call)); vals.push(...inPatch, ...wholePaths(call))
+  if (patchText(call) && !inPatch.length && readsSecret(asText(call, patchText(call), P), secret, env, P)) return true
   return vals.some(raw => hit(P.resolve(call.cwd ?? '/', raw.startsWith('~/') && home ? path.join(home, raw.slice(2)) : expandVars(raw, env))))
 }
 
@@ -206,7 +292,7 @@ const RECURSIVE_PWSH = /(?:-r(?:ecurse)?\b|-depth\b|compress-archive|robocopy|xc
 const RECURSIVE_TOOL = /grep|search|ripgrep|find_in/i
 
 /** 路径通配（* ? [..]）→ 正则；* 也匹配点开头的名字（宁可多拦），** 跨目录。Windows 不分大小写、两种斜杠都认。 */
-function globToRe(p: string, P: PathImpl): RegExp {
+function globToRe(p: string, P: PathImpl, classes = true): RegExp {
   const win = P.sep === '\\'
   const sep = win ? '[\\\\/]' : '/'
   let re = ''
@@ -214,11 +300,12 @@ function globToRe(p: string, P: PathImpl): RegExp {
     const ch = p[i]!
     if (ch === '*') { if (p[i + 1] === '*') { re += '.*'; i++ } else re += win ? '[^\\\\/]*' : '[^/]*'; continue }
     if (ch === '?') { re += win ? '[^\\\\/]' : '[^/]'; continue }
-    if (ch === '[') { const j = p.indexOf(']', i + 1); if (j > i) { re += '[' + p.slice(i + 1, j).replace(/^!/, '^').replace(/\\/g, '\\\\') + ']'; i = j; continue } }
+    if (classes && ch === '[') { const j = p.indexOf(']', i + 1); if (j > i) { re += '[' + p.slice(i + 1, j).replace(/^!/, '^').replace(/\\/g, '\\\\') + ']'; i = j; continue } }
     if (win && (ch === '\\' || ch === '/')) { re += sep; continue }
-    re += ch.replace(/[.+^${}()|\\]/g, '\\$&')
+    re += ch.replace(classes ? /[.+^${}()|\\]/g : /[.+^${}()|\\[\]]/g, '\\$&')
   }
-  return new RegExp('^' + re + '$', win ? 'i' : '')
+  // G33-1：方括号里不是合法的范围（z-a、程序里的数组）⇒ 当普通字符，不能让守卫自己崩掉、把正常的调用弄失败
+  try { return new RegExp('^' + re + '$', win ? 'i' : '') } catch (e) { if (!classes) throw e; return globToRe(p, P, false) }
 }
 const hasGlobChar = (t: string) => /[*?]|\[[^\]]+\]/.test(t)
 
@@ -234,9 +321,9 @@ function credDirs(c: string, P: PathImpl): string[] {
  * G18：这次调用会不会读到（或改到）凭据文件。
  * ① 命令原文（展开变量、去引号后）包含凭据路径；② 工作目录 / cd / workdir 之后的相对路径、路径词解析后正好是凭据（或在凭据目录里）；
  * ③ 通配符匹配到凭据；④ 递归读（grep -r、打包、复制目录……）的目标是凭据所在目录；⑤ 「.credentials.yaml」这个名字和没展开的变量 / ~ / DSH_HOME 一起出现；
- * ⑥ 读类工具的路径参数。拿不准的放行（凭据守卫只是减速带，见 README 已知问题）。
+ * ⑥ 读类工具的路径参数。prose = 查的是程序或别的文字，不是命令：里面的 * [ 多半是乘号、注释、数组 ⇒ 前半段点名了凭据所在目录才当通配符。拿不准的放行（凭据守卫只是减速带，见 README 已知问题）。
  */
-export function touchesCredential(call: GuardCall, creds: string[], env: Record<string, string | undefined>, P: PathImpl = path): boolean {
+export function touchesCredential(call: GuardCall, creds: string[], env: Record<string, string | undefined>, P: PathImpl = path, prose = false): boolean {
   const win = P.sep === '\\'
   const files = creds.map(c => P.resolve(c.replace(/[\\/]+$/, '')))
   const norm = (s: string) => win ? s.toLowerCase().replace(/\//g, '\\') : s
@@ -277,7 +364,7 @@ export function touchesCredential(call: GuardCall, creds: string[], env: Record<
     for (const t of toks) {
       for (const b of bases) {
         const r = P.resolve(b, t)
-        if (hasGlobChar(t)) { if (globHit(r, recursive)) return true; continue }
+        if (hasGlobChar(t)) { if ((!prose || files.some(c => norm(r).startsWith(norm(P.dirname(c) + P.sep)))) && globHit(r, recursive)) return true; if (!prose) continue }
         if (inCred(r)) return true // ② 正好是凭据 / 在凭据目录里
         if (recursive && inDirRange(r)) return true // ④ 递归读凭据所在目录
       }
@@ -295,6 +382,8 @@ export function touchesCredential(call: GuardCall, creds: string[], env: Record<
     const v = args[k]
     for (const x of Array.isArray(v) ? v : [v]) if (typeof x === 'string' && x) vals.push(x)
   }
+  const inPatch = patchTargets(patchText(call)); vals.push(...inPatch, ...wholePaths(call))
+  if (patchText(call) && !inPatch.length && touchesCredential(asText(call, patchText(call), P), creds, env, P, true)) return true
   const recursive = RECURSIVE_TOOL.test(String(call.name ?? ''))
   for (const raw of vals) {
     const ex = raw.startsWith('~/') && home ? P.join(home, raw.slice(2)) : (call.name === 'pwsh' ? raw : expandVars(raw, env))

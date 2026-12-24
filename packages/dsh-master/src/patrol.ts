@@ -63,7 +63,7 @@ export class Patrol {
     if (this.core.directEnabled) out.push(...this.directFindings(now))
     for (const d of this.store.deliveriesByState('error')) out.push({ key: `delivery-error:${d.key}`, text: `消息投不出去（已放弃重试）：${d.from_id} → ${d.to_id}，${d.key}：${d.last_error}` })
     // G14 审稿 MUST 2：一件一条 key。0.2.0 把所有编号拼成一个 key（asks:3,4），答掉一件 key 就变了，被当成新增照样叫醒总管
-    for (const a of this.store.openAsks()) out.push({ key: `ask:${a.id}`, text: `等用户定：${a.code ?? `#${a.id}`}（${a.task}）${a.question.slice(0, 40)}` })
+    for (const a of this.store.openAsks()) if (a.pending === null) out.push({ key: `ask:${a.id}`, text: `等用户定：${a.code ?? `#${a.id}`}（${a.task}）${a.question.slice(0, 40)}` })
     // G14 ③b（T005 待评估第 7 项 ③）：结案任务上来的迟到回报只 inject、不叫醒总管 ⇒ 总管上一轮开始之后来的、7 天内的，报出来（总管跑过一轮就消失）
     const masterTurn = this.store.getTurn(this.core.masterId)?.started_ms ?? 0
     for (const e of this.store.events({ type: 'task/late-report' })) {

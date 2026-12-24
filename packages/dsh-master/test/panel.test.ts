@@ -8,7 +8,7 @@ import { Store } from '../src/store.ts'
 import { checkPost, readLimited, filterTasks, validateAction } from '../src/panel-api.ts'
 import { PanelService, gateKey, type PanelPort, type TurnText } from '../src/panel-service.ts'
 import { Attribution } from '../src/attrib.ts'
-import { fileAddress, findPaths, stripHeader, NotifyBatcher, notifyItems, escapeIntrawordStars, linkItemNos, inlineNoParts, checkPath } from '../src/client/index.ts'
+import { fileAddress, findPaths, stripHeader, escapeIntrawordStars, linkItemNos, inlineNoParts, checkPath } from '../src/client/index.ts'
 import { tmpdir, fakeClock, FakeDeliveryPort, FakeSessionPort } from './helpers.ts'
 
 describe('面板 · 读请求体', () => {
@@ -102,7 +102,7 @@ function setupPanel() {
   const core = new Core(store, new Delivery(store, dport, clock), new FakeSessionPort(), clock, { idleGraceMs: 1000, mem })
   const attrib = new Attribution(store, core, clock)
   const pport = new FakePanelPort()
-  const panel = new PanelService(store, core, attrib, pport, clock)
+  const panel = new PanelService(store, core, attrib, pport, clock, { undoMs: 0 })
   return { dir, clock, store, core, attrib, pport, panel, dport }
 }
 const flush = () => new Promise(r => setImmediate(r))
@@ -202,23 +202,6 @@ describe('面板 · 客户端小工具', () => {
   })
 })
 
-describe('面板 · 浏览器通知合并', () => {
-  it('第一批只当基线；之后新条目 60 秒内合并成一条；旧条目不重复', () => {
-    const b = new NotifyBatcher(60_000)
-    expect(b.feed([{ key: 'a', text: 'A' }], 0)).toBeUndefined()                        // 基线
-    expect(b.feed([{ key: 'a', text: 'A' }, { key: 'b', text: 'B' }], 1000)).toEqual({ title: '总管看板', body: 'B' })
-    expect(b.feed([{ key: 'c', text: 'C' }], 5000)).toBeUndefined()                      // 60 秒内：攒着
-    expect(b.feed([{ key: 'd', text: 'D' }, { key: 'b', text: 'B' }], 30_000)).toBeUndefined()
-    expect(b.flush(61_000)).toEqual({ title: '总管看板：2 件事', body: 'C\nD' })        // 到点合并
-    expect(b.flush(200_000)).toBeUndefined()
-  })
-  it('notifyItems：等你定、等你处理的任务；结束的任务不算', () => {
-    const items = notifyItems({ asks: [{ id: 3, task: 'T1', question: '选哪个' }],
-      tasks: [{ id: 'T1', state: '待验收', title: 'x', closed: false }, { id: 'T2', state: '进行中', title: 'y', closed: false }, { id: 'T3', state: '取消', title: 'z', closed: true }] })
-    expect(items.map(i => i.key)).toEqual(['ask:3', 'task:T1:待验收'])
-  })
-})
-
 describe('面板 · 接口只挂 connection.fetch（钉子）', () => {
   it('源码里 webServer.register 只有调试接口 /dsh-master-debug（正常模式一处、G21 降级模式一处），都只在 debugControl 打开时注册；面板路由都在 connection.fetch 下', () => {
     const src = fs.readFileSync(path.join(import.meta.dirname, '../src/index.ts'), 'utf8')
@@ -230,7 +213,7 @@ describe('面板 · 接口只挂 connection.fetch（钉子）', () => {
     const lockedSrc = fs.readFileSync(path.join(import.meta.dirname, '../src/locked-mode.ts'), 'utf8')
     expect(lockedSrc).not.toMatch(/webServer/)
     const fetchRoutes = [...src.matchAll(/(?:getRoute\(|connection\.fetch\.register\(\{ path: )'([^']+)'/g)].map(m => m[1])
-    expect(fetchRoutes.sort()).toEqual(['/api/dsh-master/action', '/api/dsh-master/candidates', '/api/dsh-master/models', '/api/dsh-master/projects', '/api/dsh-master/refs', '/api/dsh-master/sessions', '/api/dsh-master/state', '/api/dsh-master/thread', '/api/dsh-master/turn', '/api/dsh-master/turns', '/api/dsh-master/usage', '/api/dsh-master/whoami'])
+    expect(fetchRoutes.sort()).toEqual(['/api/dsh-master/action', '/api/dsh-master/attention', '/api/dsh-master/candidates', '/api/dsh-master/continue-preview', '/api/dsh-master/dream', '/api/dsh-master/models', '/api/dsh-master/projects', '/api/dsh-master/refs', '/api/dsh-master/sessions', '/api/dsh-master/state', '/api/dsh-master/stop-preview', '/api/dsh-master/thread', '/api/dsh-master/turn', '/api/dsh-master/turns', '/api/dsh-master/usage', '/api/dsh-master/whoami'])
     expect(src).not.toMatch(/dsh-master\/upload/) // G4c 删掉的上传接口不再挂
   })
 })

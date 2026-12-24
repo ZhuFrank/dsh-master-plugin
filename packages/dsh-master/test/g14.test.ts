@@ -212,7 +212,7 @@ describe('G14 ① 重活队列', async () => {
 })
 
 describe('G14 库版本钉子', () => {
-  it('最新库版本是 6（① 重活加 cancelled、⑤ reminders 表）；以后每加一次迁移改这里', () => { expect(SCHEMA_VERSION).toBe(6) })
+  it('最新库版本是 11（v5 重活加 cancelled、v6 reminders 表、v7 G26 事件索引、v8 G27 停下时的消息备份、v9 G28 等你定的列、v10 G30 做梦记录、v11 G32 插话读到没有）；以后每加一次迁移改这里', () => { expect(SCHEMA_VERSION).toBe(11) })
 })
 
 describe('G14 审稿 SHOULD 5：重活卡住只报一次（内存在门槛上下抖也不反复叫醒）', () => {

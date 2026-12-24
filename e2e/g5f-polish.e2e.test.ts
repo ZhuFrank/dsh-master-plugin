@@ -97,6 +97,8 @@ it('G5-F：补扫 / 轻任务验收 / 产物 / 横幅名字 / 窄屏按钮', asy
   // G11-5：直接点选项本身（role=radio）。旧写法按文字找最短的元素再 closest，在 0.2.2 的新卡片上点到的不是选项，选不中、「提交」一直灰
   expect(await p.click(`[...document.querySelectorAll('[role=radio],[role=option],button')].find(e=>e.textContent.trim().endsWith('方案A'))`)).toBe(true)
   await p.waitFor('提交可点', `[...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='提交'&&!b.disabled)`, 5000)
+  // G28：从看板跳过来时右侧栏正在收起，「提交」会从 x≈605 移到 x≈1036；量完位置就点会落空（G27、G28 的代码都偶尔红）⇒ 等它停稳再点
+  await p.waitFor('提交按钮停稳', `(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='提交');const x=b.getBoundingClientRect().x;const same=window.__submitX===x;window.__submitX=x;return same&&(window.__submitN=(window.__submitN??0)+1)>=2||(same||(window.__submitN=0),false)})()`, 10_000)
   expect(await p.click(`[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='提交')`)).toBe(true)
   await sb.waitFor('补扫进来的提问答完就消失', async () => (await waitingDbg()).every((w: any) => w.session !== QID))
   expect((await waitingDbg()).map((w: any) => w.session)).toEqual(['plain-a'])

@@ -106,7 +106,7 @@ describe('② 巡检报「就绪等验收太久」', () => {
     s.clock.advance(46 * 60_000)
     expect(patrol.findings().some(f => f.key.startsWith('await-review:T004'))).toBe(false)
     const ask = s.store.openAsks().find(q => q.task === 'T004')!
-    s.store.answerAsk(ask.id, '可以', '2026-12-03T18:00:00+08:00')
+    s.store.closeAsk(ask.id, { answer: '可以', by: 'user', at: '2026-12-03T18:00:00+08:00' })
     expect(patrol.findings().some(f => f.key.startsWith('await-review:T004'))).toBe(true)
   })
 })

@@ -2,6 +2,7 @@
  * DSH 一侧的实现：投递（照官方原型 delivery.ts）与会话操作。
  * 只用 ctx 上的服务，不 import 任何 @deepseek-ai 包（link 安装解析不到，spike G1 坑 1）。
  */
+import { BeforeCallError, type ModelReply } from './dream.ts'
 import fs from 'node:fs'
 import type { DeliveryPort, DeliverInput } from './delivery.ts'
 import { SOURCE_KIND } from './delivery.ts'
@@ -64,6 +65,21 @@ async function readEventsFrom(ctx: Ctx, sessionId: string, start: number, each: 
   return offset
 }
 
+/** G24：DSH 0.3.0 上的模型目录（照宿主 buildModelCatalog：每个提供方列模型，列不出来的跳过，空的不算可路由）。 */
+export async function llmCatalog(ctx: any): Promise<{ routableProviders: string[]; groups: { id: string; name?: string; models: { id: string; name?: string }[] }[] }> {
+  const llm = ctx?.llm
+  if (typeof llm?.listProviders !== 'function' || typeof llm?.listModels !== 'function') throw new Error('宿主没有模型目录接口（sessionController.modelCatalog / llm.listModels 都没有）')
+  const groups: { id: string; name?: string; models: { id: string; name?: string }[] }[] = []
+  for (const p of llm.listProviders() ?? []) {
+    try {
+      const models = (await llm.listModels(p.id)) ?? []
+      const g = { id: String(p.id), ...(typeof p.name === 'string' ? { name: p.name } : {}), models: models.filter((m: any) => typeof m?.id === 'string').map((m: any) => ({ id: m.id, ...(typeof m.name === 'string' ? { name: m.name } : {}) })) }
+      if (g.models.length) groups.push(g)
+    } catch { /* 宿主也是：单个提供方失败只记进 failures，不影响别的 */ }
+  }
+  return { routableProviders: groups.map(g => g.id), groups }
+}
+
 export class DshPorts implements DeliveryPort, SessionPort, PanelPort {
   /** 每个 Agent 会话里已经有的 dsh-master 消息 ID（实时事件 + 持久历史）。 */
   private readonly seen = new WeakMap<object, { ids: Set<string>; loaded?: Promise<void> }>()
@@ -91,6 +107,25 @@ export class DshPorts implements DeliveryPort, SessionPort, PanelPort {
     const r = await this.ctx.sessionController.resolveAgent(id)
     if ('error' in r) throw new Error(`resolveAgent(${id}): ${r.error?.code ?? JSON.stringify(r.error)}`)
     return r.agent
+  }
+
+  /** G28：这个会话收到过的用户消息：记录里的 + 收件箱里排着的（编号、看板发话的请求号）。 */
+  async received(id: string): Promise<{ ids: Set<string>; rpc: Set<string> }> {
+    const ids = new Set<string>(); const rpc = new Set<string>(); const add = (m: any) => { if (m?.id) ids.add(String(m.id)); if (m?.source?.rpcId) rpc.add(String(m.source.rpcId)) }
+    await readEvents(this.ctx, id, e => { if (e.type === 'user/message') add(e.data) })
+    const a = await this.agentOf(id); for (const m of [...(a?.inbox?.nextTurn ?? []), ...(a?.inbox?.nextStep ?? [])]) add(m)
+    return { ids, rpc }
+  }
+
+  /** G27：会话记录里已经处理过的用户消息编号。 */
+  async messageIds(id: string): Promise<Set<string>> {
+    const out = new Set<string>(); await readEvents(this.ctx, id, e => { if (e.type === 'user/message' && e.data?.id) out.add(String(e.data.id)) }); return out
+  }
+
+  /** G27：拿到这个会话的宿主智能体（没载入就载入）；会话不在了 ⇒ undefined。 */
+  async agentOf(id: string): Promise<Agent | undefined> {
+    const r = await this.ctx.sessionController.resolveAgent(id)
+    return 'error' in r ? undefined : r.agent
   }
 
   async deliver(input: DeliverInput): Promise<'delivered' | 'already'> {
@@ -149,7 +184,10 @@ export class DshPorts implements DeliveryPort, SessionPort, PanelPort {
 
   /** 宿主目录里现在能用的模型（只放有值的字段）。目录拿不到 ⇒ 抛错，调用方报清楚。 */
   async catalogModels(): Promise<CatalogModel[]> {
-    const catalog = await this.ctx.sessionController.modelCatalog()
+    // G24：DSH 0.3.0 把模型目录挪到了 settings controller（remote.models.catalog），sessionController.modelCatalog 没了；
+    // 那个目录是从 ctx.llm 现算的（dsh-api-settings-controller buildModelCatalog），宿主没有导出 ⇒ 0.3 上照它的算法自己算一份。
+    const sc = this.ctx.sessionController
+    const catalog = typeof sc?.modelCatalog === 'function' ? await sc.modelCatalog() : await llmCatalog(this.ctx)
     const routable = new Set<string>(Array.isArray(catalog?.routableProviders) ? catalog.routableProviders : (catalog?.groups ?? []).map((g: any) => g.id))
     const out: CatalogModel[] = []
     for (const g of catalog?.groups ?? []) {
@@ -273,6 +311,22 @@ export class DshPorts implements DeliveryPort, SessionPort, PanelPort {
     })()
     try { await cur.busy } finally { cur.busy = undefined }
     return cur.byModel
+  }
+
+  /** G30：用户的默认模型（provider/model）。 */
+  async defaultModelKey(): Promise<string | undefined> { const r = pickRoute(await this.ctx.get?.('agentDefaultModel')?.currentSelection?.()); return r ? routeKey(r) : undefined }
+  /** G30：单独调一次模型——不给工具、不挂在任何会话上（宿主自己起标题也是这么调的，G25 三个版本实测）。 */
+  async complete(key: string, system: string, text: string, maxTokens: number, signal: AbortSignal): Promise<ModelReply> {
+    const i = key.indexOf('/'); let call: any
+    // 模型名、提供方写错在这一步就抛错，还没连模型接口
+    try { call = await this.ctx.llm.prepareCall({ provider: key.slice(0, i), model: key.slice(i + 1), maxTokens }, signal) } catch (e) { throw new BeforeCallError(`${key} 用不了：${String((e as any)?.message ?? e)}`) }
+    const out: ModelReply = { text: '', finish: { kind: 'none', message: '模型没回完就断了' } }
+    for await (const c of call.stream({ ...call.config, messages: [{ role: 'user', content: [{ type: 'text', text }] }], system, signal })) {
+      if (c.type === 'text-delta') out.text += c.text
+      else if (c.type === 'usage') out.usage = c.usage
+      else if (c.type === 'finish') out.finish = { kind: String(c.reason?.kind), ...(c.reason?.failure ? { message: `${c.reason.failure.code ?? ''} ${c.reason.failure.message ?? ''}`.trim() } : {}) }
+    }
+    return out
   }
 
   /** G23：某个模型的单价（memberModels 里的 price 优先，其次 pricing.models）。没配 ⇒ undefined。 */

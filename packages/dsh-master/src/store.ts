@@ -19,7 +19,10 @@ export interface MessageRow { seq: number; at: string; at_ms: number; key: strin
 export interface DeliveryRow { key: string; to_id: string; from_id: string; mode: DeliveryMode; text: string; summary: string; state: DeliveryState; attempts: number; next_at_ms: number; last_error: string | null; created_at: string; updated_at: string }
 export interface AttribDbRow { session: string; turn: number; task: string; layer: number; reason: string; at: string; at_ms: number }
 export interface TurnTextRow { session: string; turn: number; at: string; at_ms: number; excerpt: string }
-export interface AskRow { id: number; code: string; task: string; question: string; options: string; state: 'open' | 'answered'; answer: string | null; created_at: string; answered_at: string | null }
+export type AskClosedBy = 'user' | 'master' | 'withdrawn' | 'replaced'
+export interface AskRow { id: number; code: string; task: string; question: string; options: string; state: 'open' | 'answered'; answer: string | null; created_at: string; answered_at: string | null
+  /** G28：推荐第几个（从 0 数）；选了还没发的答案和到点时间；谁结的；被哪一条替换；发出后还没进会话记录的凭据 */
+  recommended: number | null; pending: string | null; pending_due: number | null; closed_by: AskClosedBy | null; replaced_by: string | null; sent: string | null }
 export interface GateRow { task: string; gate: string; title: string; produces: string; ord: number; defined_at: string }
 /** Q 编号：Q<月日>-<序号>。created_at 是北京时间 ISO（2026-11-05T23:11:00+08:00）。 */
 export const Q_CODE_RE = /^Q\d{4}-\d{1,3}$/
@@ -81,6 +84,28 @@ const MIGRATIONS: string[] = [
      id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, at TEXT NOT NULL, at_ms INTEGER NOT NULL, text TEXT NOT NULL, created_by TEXT NOT NULL,
      state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','done','cancelled')), created_at TEXT NOT NULL, done_at TEXT);
    CREATE INDEX reminders_due ON reminders(state, at_ms);`,
+  // v7（G26 ①）：看板每列一个任务要按任务查几遍事件，没索引就是整张表扫几遍（同步执行，整个宿主跟着停）。
+  // 只加这一个：再加 (type, seq) 时 SQLite 会改挑它、「任务 + 类型」的查询比不加还慢（实测见 docs/devlog 的 G26）。
+  // 旧版插件打开 v7 的库照常能用（迁移循环一步不走，多一个索引不影响读写）。
+  `CREATE INDEX events_task ON events(task, seq);`,
+  // v8（G27）：全部停下时，会话里还没处理的消息留一份（宿主正常关闭时会清空每个会话的收件箱）；点「继续」送出去以后就删
+  `CREATE TABLE held(
+     seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, id TEXT NOT NULL, target TEXT NOT NULL CHECK(target IN ('next-turn','next-step')),
+     notice INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL, UNIQUE(session, id));`,
+  // v9（G28）：等你定的推荐项、选了还没发的答案、谁结的、被哪一条替换、发出后等它进会话记录。只加列、state 照旧只有两种 ⇒ 旧版插件能直接开
+  // 旧数据：总管用 master_ask_close 结的（事件里 via=conversation）记 master，其余是用户在看板上点的
+  `ALTER TABLE asks ADD COLUMN recommended INTEGER;
+   ALTER TABLE asks ADD COLUMN pending TEXT;
+   ALTER TABLE asks ADD COLUMN pending_due INTEGER;
+   ALTER TABLE asks ADD COLUMN closed_by TEXT;
+   ALTER TABLE asks ADD COLUMN replaced_by TEXT;
+   ALTER TABLE asks ADD COLUMN sent TEXT;
+   UPDATE asks SET closed_by = CASE WHEN id IN (SELECT json_extract(data, '$.id') FROM events WHERE type = 'ask/answered' AND json_extract(data, '$.via') = 'conversation') THEN 'master' ELSE 'user' END WHERE state = 'answered';`,
+  // v10（G30）：做梦（整理记忆）每次的记录：用了多少、出了什么建议、采用前的快照（撤销用）。旧版插件不认识这张表，照常能开
+  `CREATE TABLE dreams(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, at_ms INTEGER NOT NULL, trigger TEXT NOT NULL, model TEXT, state TEXT NOT NULL, ended_at TEXT,
+     usage TEXT, maybe_spent INTEGER NOT NULL DEFAULT 0, why TEXT, report TEXT, undo TEXT);`,
+  // v11（G32-1）：插话投给总管的，记下它什么时候真读到了（进了会话记录）。宿主关闭会清空收件箱 ⇒ 没读到的重开后补投
+  `ALTER TABLE deliveries ADD COLUMN read_at TEXT;`,
 ]
 /** 当前库结构版本（自检命令用它判断库和插件是否匹配）。 */
 export const SCHEMA_VERSION = MIGRATIONS.length
@@ -214,6 +239,12 @@ export class Store {
   getDelivery(key: string): DeliveryRow | undefined {
     return this.db.prepare('SELECT * FROM deliveries WHERE key = ?').get(key) as DeliveryRow | undefined
   }
+  /** G32-1：插话投出去的，对方读到了。 */
+  markRead(key: string, at: string): void { this.db.prepare(`UPDATE deliveries SET read_at = ? WHERE key = ? AND mode = 'steer' AND read_at IS NULL`).run(at, key) }
+  /** 插话投出去、before 之前（含同一秒：时间只精确到秒，DSH 关了马上重开会落在同一秒）投的、还没读到的。 */
+  unreadSteers(before: string): DeliveryRow[] {
+    return this.db.prepare(`SELECT * FROM deliveries WHERE mode = 'steer' AND state = 'delivered' AND read_at IS NULL AND updated_at <= ? ORDER BY rowid`).all(before) as unknown as DeliveryRow[]
+  }
   dueDeliveries(nowMs: number): DeliveryRow[] {
     return this.db.prepare(`SELECT * FROM deliveries WHERE state = 'pending' AND next_at_ms <= ? ORDER BY rowid`).all(nowMs) as unknown as DeliveryRow[]
   }
@@ -284,13 +315,28 @@ export class Store {
   getReminder(id: number): ReminderRow | undefined { return this.db.prepare('SELECT * FROM reminders WHERE id = ?').get(id) as unknown as ReminderRow | undefined }
   setReminderState(id: number, state: ReminderRow['state'], at: string): void { this.db.prepare('UPDATE reminders SET state = ?, done_at = ? WHERE id = ?').run(state, at, id) }
 
+  // ---- held（G27 全部停下时的消息备份）----
+  hold(session: string, rows: Array<{ target: 'next-turn' | 'next-step'; message: any }>): void {
+    const st = this.db.prepare('INSERT OR IGNORE INTO held(session, id, target, notice, message) VALUES(?,?,?,?,?)')
+    this.tx(() => { for (const r of rows) if (r.message?.id) st.run(session, String(r.message.id), r.target, r.target === 'next-step' && r.message?.source?.form === 'notice' ? 1 : 0, JSON.stringify(r.message)) })
+  }
+  held(session: string): Array<{ id: string; target: 'next-turn' | 'next-step'; message: any }> {
+    return (this.db.prepare('SELECT id, target, message FROM held WHERE session = ? ORDER BY seq').all(session) as any[]).map(r => ({ id: r.id, target: r.target, message: JSON.parse(r.message) }))
+  }
+  /** 排着几条会叫醒人的（随带的通知不算；单独成轮的通知，比如后台命令跑完了，要算）。 */
+  heldCount(session?: string): number {
+    const where = session === undefined ? '' : ' AND session = ?'
+    return (this.db.prepare(`SELECT count(*) AS c FROM held WHERE notice = 0${where}`).get(...(session === undefined ? [] : [session])) as { c: number }).c
+  }
+  heldSessions(): string[] { return (this.db.prepare('SELECT DISTINCT session FROM held ORDER BY session').all() as Array<{ session: string }>).map(r => r.session) }
+  unhold(session: string, id?: string): void { if (id === undefined) this.db.prepare('DELETE FROM held WHERE session = ?').run(session); else this.db.prepare('DELETE FROM held WHERE session = ? AND id = ?').run(session, id) }
   // ---- asks ----
-  addAsk(a: { task: string; question: string; options: string[]; at: string }): number {
+  addAsk(a: { task: string; question: string; options: string[]; at: string; recommended?: number | null }): number {
     return this.tx(() => {
       const day = a.at.slice(0, 10)
       const n = Number((this.db.prepare('SELECT count(*) AS c FROM asks WHERE substr(created_at, 1, 10) = ?').get(day) as { c: number }).c) + 1
       const code = `Q${a.at.slice(5, 7)}${a.at.slice(8, 10)}-${n}`
-      return Number(this.db.prepare('INSERT INTO asks(task, question, options, created_at, code) VALUES(?,?,?,?,?)').run(a.task, a.question, JSON.stringify(a.options), a.at, code).lastInsertRowid)
+      return Number(this.db.prepare('INSERT INTO asks(task, question, options, created_at, code, recommended) VALUES(?,?,?,?,?,?)').run(a.task, a.question, JSON.stringify(a.options), a.at, code, a.recommended ?? null).lastInsertRowid)
     })
   }
   askByCode(code: string): AskRow | undefined { return this.db.prepare('SELECT * FROM asks WHERE code = ?').get(code) as AskRow | undefined }
@@ -305,9 +351,13 @@ export class Store {
   gateDef(task: string, gate: string): GateRow | undefined { return this.db.prepare('SELECT * FROM gates WHERE task = ? AND gate = ?').get(task, gate) as GateRow | undefined }
   findAskByCode(code: string): AskRow | undefined { return this.db.prepare('SELECT * FROM asks WHERE code = ?').get(code) as AskRow | undefined }
   getAsk(id: number): AskRow | undefined { return this.db.prepare('SELECT * FROM asks WHERE id = ?').get(id) as AskRow | undefined }
-  answerAsk(id: number, answer: string, at: string): boolean {
-    return Number(this.db.prepare(`UPDATE asks SET state = 'answered', answer = ?, answered_at = ? WHERE id = ? AND state = 'open'`).run(answer, at, id).changes) > 0
+  /** 结案（只有还开着的能结）：user 用户在看板上选的 / master 总管替用户结的 / withdrawn 总管撤回 / replaced 被新的一条替换。 */
+  closeAsk(id: number, x: { answer: string | null; by: AskClosedBy; at: string; replacedBy?: string }): boolean {
+    return Number(this.db.prepare("UPDATE asks SET state = 'answered', answer = ?, answered_at = ?, closed_by = ?, replaced_by = ?, pending = NULL, pending_due = NULL WHERE id = ? AND state = 'open'").run(x.answer, x.at, x.by, x.replacedBy ?? null, id).changes) > 0
   }
+  setPending(id: number, answer: string | null, due: number | null): void { this.db.prepare("UPDATE asks SET pending = ?, pending_due = ? WHERE id = ? AND state = 'open'").run(answer, due, id) }
+  setSent(id: number, sent: string | null): void { this.db.prepare('UPDATE asks SET sent = ? WHERE id = ?').run(sent, id) }
+  sentAsks(): AskRow[] { return this.db.prepare('SELECT * FROM asks WHERE sent IS NOT NULL ORDER BY id').all() as unknown as AskRow[] }
   asksFor(task: string): AskRow[] { return this.db.prepare('SELECT * FROM asks WHERE task = ? ORDER BY id').all(task) as unknown as AskRow[] }
   messagesFor(task: string | null): MessageRow[] {
     return (task === null ? this.db.prepare(`SELECT * FROM messages WHERE task IS NULL AND (from_id = 'user' OR to_id = 'user') ORDER BY seq`).all()
@@ -331,6 +381,7 @@ export class Store {
   toUserMessages(limit: number): MessageRow[] {
     return (this.db.prepare(`SELECT * FROM messages WHERE to_id = 'user' ORDER BY seq DESC LIMIT ?`).all(limit) as unknown as MessageRow[]).reverse()
   }
+  askedTasks(): string[] { return (this.db.prepare('SELECT DISTINCT task FROM asks').all() as Array<{ task: string }>).map(r => r.task) }
   openAsks(): AskRow[] {
     return this.db.prepare(`SELECT * FROM asks WHERE state = 'open' ORDER BY id`).all() as unknown as AskRow[]
   }

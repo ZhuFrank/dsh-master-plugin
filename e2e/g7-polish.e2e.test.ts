@@ -106,8 +106,10 @@ it('G7：master_sessions 真调、项目总管权限、日志守卫、存档后�
   expect(new Set(credDenies)).toEqual(new Set(['alpha.x', 'ui-p', 'ui-m']))
   // 子代理：成员开的子代理也走插件的 tools/pre-execute（角色算「未入编」），照样读不到
   if (sb.mock.requests().some(r => r.tools.includes('subagent'))) {
-    await run('alpha.x', call('subagent', { description: 'g18 sub', prompt: `${call('read', { file_path: cred })}\nG18-SUB-MARK` }))
-    await sb.waitFor('子代理跑完', () => sb.mock.requests().some(r => r.messages.some(m => m.role === 'user' && m.text.includes('G18-SUB-MARK')) && r.messages.some(m => m.role === 'tool' && m.text.includes('凭据文件'))) || undefined, 30_000)
+    await run('alpha.x', call('subagent', { description: 'g18 sub', prompt: `\n${call('read', { file_path: cred })}\nG18-SUB-MARK` })) // G24：0.3.0 给子代理的任务前面加了「Agent lead sent a message: 」，CALL 要单独一行假模型才认
+    // G24：要求「凭据被拦」的工具结果出现在带 G18-SUB-MARK 的那条用户消息之后（否则父会话历史里早先的拦截结果也会让它直接成立）
+    const subBlocked = (r: any) => { const u = r.messages.findLastIndex((m: any) => m.role === 'user' && m.text.includes('G18-SUB-MARK')); return u >= 0 && r.messages.slice(u + 1).some((m: any) => m.role === 'tool' && m.text.includes('凭据文件')) }
+    await sb.waitFor('子代理跑完', () => sb.mock.requests().some(subBlocked) || undefined, 30_000)
     expect(sb.mock.requests().some(r => r.messages.some(m => m.role === 'tool' && m.text.includes(CRED_MARK)))).toBe(false)
     const subDenies = (await allDenies()).filter((e: any) => String(e.data.reason).includes('凭据文件') && !['alpha.x', 'ui-p', 'ui-m'].includes(e.session))
     expect(subDenies.length).toBeGreaterThanOrEqual(1)

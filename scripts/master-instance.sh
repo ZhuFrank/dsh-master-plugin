@@ -14,6 +14,16 @@ export DSH_HOME="${MASTER_DSH_HOME:-$HOME/.dsh-master}"
 export DSH_AGENTS_HOME="${DSH_HOME}/agents-home"
 PORT="${MASTER_PORT:-3090}"
 PIDF="${DSH_HOME}/dsh.pid"; LOG="${DSH_HOME}/logs/dsh.log"
+# G22（2026-12-04）：3090 长期实例用单独装的 DSH 本体 + Node 24，不再用全局 /opt/homebrew 的 dsh
+# （全局那份 0.2.1-rc.5 还给日常的 3080 / 3081 用；按成员选模型要本体 ≥0.2.2，0.2.2 要 Node ≥24.9）。
+# MASTER_HOST：本体目录（里面有 node_modules/.bin/dsh）；写 global 就切回全局 dsh（原来的写法）。
+# 只在没设 MASTER_DSH_HOME（= 3090 本身）时默认用单独本体；测试 / 沙盒设了 MASTER_DSH_HOME 的，照旧用调用方 PATH 里的 dsh。
+# 切回原来的全局本体：MASTER_HOST=global scripts/master-instance.sh stop && MASTER_HOST=global scripts/master-instance.sh start
+if [ -z "${MASTER_DSH_HOME:-}" ]; then MASTER_HOST="${MASTER_HOST:-$HOME/dsh-master-host/dsh-0.2.2-rc.5}"; else MASTER_HOST="${MASTER_HOST:-global}"; fi
+if [ "${MASTER_HOST}" != global ]; then
+  [ -x "${MASTER_HOST}/node_modules/.bin/dsh" ] || { echo "找不到 DSH 本体 ${MASTER_HOST}/node_modules/.bin/dsh（要切回全局本体就设 MASTER_HOST=global）"; exit 1; }
+  export PATH="${MASTER_HOST}/node_modules/.bin:${MASTER_NODE_BIN:-$HOME/dsh-master-host/node-v24.22.2-darwin-arm64/bin}:${PATH}"
+fi
 # 仓库根：脚本所在目录的上一级（不写死开发目录）
 REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
 # 防线：绝不对日常用的 ~/.dsh 动手
@@ -78,7 +88,7 @@ case "${1:-status}" in
     rm -f "$PIDF"; echo "端口 ${PORT} 已释放" ;;
   status)
     L=$(listener)
-    if [ -n "$L" ] && ours "$L"; then echo "运行中 pid=${L} 端口 ${PORT}"
+    if [ -n "$L" ] && ours "$L"; then echo "运行中 pid=${L} 端口 ${PORT}；进程命令：$(ps -o command= -p "$L" | cut -c1-160)"
     elif [ -n "$L" ]; then echo "端口 ${PORT} 被别的进程占着 pid=${L}（不是本实例）"; exit 1
     else echo "没在运行"; exit 3; fi ;;
   url) T=$(grep -o 'token=[A-Za-z0-9_-]*' "$LOG" | tail -1); echo "http://127.0.0.1:${PORT}/?${T}" ;;

@@ -14,7 +14,9 @@ export interface DeliverInput { to: string; messageId: string; text: string; mod
 /** DSH 那一侧：成功返回 'delivered'；目标里已经有这条消息返回 'already'；失败抛错。 */
 export interface DeliveryPort { deliver(input: DeliverInput): Promise<'delivered' | 'already'> }
 
-export interface DeliveryOptions { ratePerMinute: number; maxBytes: number; maxAttempts: number; backoffMs: number }
+export interface DeliveryOptions { ratePerMinute: number; maxBytes: number; maxAttempts: number; backoffMs: number
+  /** G27：返回 true ⇒ 只排队、不投（项目全部停下时）。每投一条之前都看一次。 */
+  hold?: () => boolean }
 export const DEFAULT_DELIVERY_OPTIONS: DeliveryOptions = { ratePerMinute: 6, maxBytes: 16 * 1024, maxAttempts: 3, backoffMs: 2000 }
 
 export class DeliveryError extends Error {
@@ -64,6 +66,26 @@ export class Delivery {
     })
   }
 
+  /** G32-1：消息进了对方的会话记录 = 读到了。 */
+  recorded(_session: string, messageId: string): void {
+    if (messageId.startsWith(`${SOURCE_KIND}:`)) this.store.markRead(messageId.slice(SOURCE_KIND.length + 1), bjtIso(this.clock()))
+  }
+  /**
+   * G32-1：DSH 重开时，把插话投出去、对方还没读到的标回待投（宿主关闭时清空了收件箱）。
+   * 只看这次进程启动以前投的：插件重载时宿主没关，消息还在收件箱里。会话记录或收件箱里其实有的，投递时按编号查得出来，不会送第二份。
+   */
+  requeueUnread(processStartMs: number): number {
+    const now = this.clock(); const at = bjtIso(now)
+    return this.store.tx(() => {
+      const rows = this.store.unreadSteers(bjtIso(processStartMs))
+      for (const d of rows) {
+        this.store.markDelivery(d.key, { state: 'pending', attempts: 0, next_at_ms: now, last_error: null }, at)
+        this.store.addEvent({ at, session: d.to_id, type: 'message/requeued', data: { key: d.key } })
+      }
+      return rows.length
+    })
+  }
+
   /** 投递所有到期的待投消息；重入时合并成再跑一遍。 */
   pump(): Promise<void> {
     if (this.pumping) { this.again = true; return this.pumping }
@@ -76,7 +98,7 @@ export class Delivery {
   }
 
   private async pumpOnce(): Promise<void> {
-    for (const d of this.store.dueDeliveries(this.clock())) await this.attempt(d)
+    for (const d of this.store.dueDeliveries(this.clock())) { if (this.opts.hold?.()) return; await this.attempt(d) }
   }
 
   private async attempt(d: DeliveryRow): Promise<void> {

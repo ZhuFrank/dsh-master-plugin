@@ -3,7 +3,10 @@
  * G4c 起不再从看板发消息、不收图片、不捕获总管回复（对话一律回原生窗口）。和 DSH 的交互只经 PanelPort。
  */
 import path from 'node:path'
-import type { Store, TaskRow } from './store.ts'
+import type { Store, TaskRow, AskRow } from './store.ts'
+import { Answers, AnswerError, label } from './answers.ts'
+import { NEEDS_YOU } from './board-groups.ts'
+import { DreamError, type Dream } from './dream.ts'
 import { Core, ToolInputError, TERMINAL_TASK_STATES, routeKey, type CatalogModel } from './core.ts'
 import { filterTasks, viewState, type PanelAction, type PanelView, type ViewMarks } from './panel-api.ts'
 import type { Attribution } from './attrib.ts'
@@ -31,11 +34,35 @@ export function gateKey(g: unknown): string | undefined {
 
 const HIDDEN_EVENTS = new Set(['message/queued', 'message/delivered', 'message/retry', 'view/changed'])
 
+/** G28：选了以后多久才发出，这段时间可以撤回。 */
+export const ANSWER_UNDO_MS = 10_000
+/** 给卡片和时间线看的提问状态。 */
+export const askView = (a: AskRow, now: number) => ({ recommended: a.recommended, closedBy: a.state === 'answered' ? a.closed_by : null, replacedBy: a.replaced_by,
+  pending: a.pending === null ? null : { answer: a.pending, inMs: Math.max(0, (a.pending_due ?? 0) - now) } })
+
 /** G14 ③c：等你定挂多久算超时（状态栏标红）。 */
 export const ASK_OVERDUE_MS = 2 * 3600_000
 
 export class PanelService {
-  constructor(private readonly store: Store, private readonly core: Core, private readonly attrib: Attribution, private readonly port: PanelPort, private readonly clock: Clock) {}
+  readonly answers: Answers
+  constructor(private readonly store: Store, private readonly core: Core, private readonly attrib: Attribution, private readonly port: PanelPort, private readonly clock: Clock, private readonly opts: { undoMs?: number; dream?: Dream } = {}) {
+    this.answers = new Answers(store, clock, {
+      target: task => this.talkTo(task), master: () => this.core.masterId,
+      // G11-1：负责这件任务的在岗成员直接收答案；总管只留一条 inject（不叫醒，下次醒来看得到）
+      toMember: (ask, answer, member) => {
+        this.core.markUserOpened(member) // 答案开的这一轮算用户开的：成员接着干、不回报也不叫醒总管
+        const key = `answer:${ask.id}`
+        this.core.systemNotify({ key, to: member, task: ask.task, mode: 'followup', label: '回答等你定',
+          text: `用户在看板回答了等你定 ${label(ask)}（@${ask.task}）。\n问题：${ask.question}\n回答：${answer}\n按这个答案继续；要总管知道的照常用 master_report 回报。` })
+        try { this.core.systemNotify({ key: `answer-note:${ask.id}`, to: this.core.masterId, task: ask.task, mode: 'inject', label: '回答等你定',
+          text: `用户在看板回答了等你定 ${label(ask)}（@${ask.task}）：${answer}。已直接转给 ${member}，不用你转。` }) } catch { /* 限频：成员那边已经收到 */ }
+        return key
+      },
+      nameOf: id => { const s = this.store.getSession(id); return s?.title ? `${id}「${s.title}」` : id },
+      toMaster: (requestId, text) => this.port.promptUser(this.core.masterId, requestId, [{ type: 'text', text }]),
+      record: (requestId, ask, answer) => this.record(requestId, ask.task, `回答 #${ask.id}：${answer}`, this.clock()),
+    }, opts.undoMs ?? ANSWER_UNDO_MS)
+  }
 
   // ---------------- 读 ----------------
   state(q: { view?: string; from?: string; to?: string }) {
@@ -53,11 +80,23 @@ export class PanelService {
       tasks: tasks.map(t => ({ ...this.taskCard(t, asks), hidden: viewState(t, now, openAsk, focusSet, marks).hidden, archivedManual: marks.archived.has(t.id) })),
       // G14 ⑨：「已收起（n）」按钮
       hiddenCount: all.filter(t => viewState(t, now, openAsk, focusSet, marks).hidden).length,
-      asks: asks.map(a => ({ id: a.id, code: a.code, task: a.task, question: a.question, options: JSON.parse(a.options), at: bjtStamp(Date.parse(a.created_at)) })),
+      asks: asks.map(a => ({ id: a.id, code: a.code, task: a.task, question: a.question, options: JSON.parse(a.options), at: bjtStamp(Date.parse(a.created_at)), ...askView(a, now) })),
       // 看板里文件链接的白名单根目录之一（另一类是花名册会话的工作目录）
       docsRoot: this.core.mem ? this.core.mem.docs.abs('') : null,
+      ...(this.opts.dream ? { dream: this.opts.dream.brief() } : {}), // G30：整理记忆开没开、有没有建议
+      undelivered: this.answers.undelivered(), // G29：选了、发过、还没送到的
       toUser: this.store.toUserMessages(20).map(m => ({ key: m.key, task: m.task, at: bjtStamp(m.at_ms), text: m.text.slice(0, 120) })),
     }
+  }
+
+  /** G29：这个项目里等用户处理的（通知和左侧件数用；只给编号和标题）。收起、归档的任务不算，和看板默认视图一样。 */
+  attention(): Array<{ key: string; kind: 'ask' | 'task'; text: string; task: string; ask?: number; code?: string; quiet?: boolean }> {
+    const asks = this.store.openAsks()
+    const tasks = filterTasks(this.store.listTasks(), 'active', this.clock(), { from: undefined, to: undefined }, new Set(asks.map(a => a.task)), new Set(this.store.focusMap().keys()), this.viewMarks(asks))
+    return [
+      ...asks.map(a => ({ key: `ask:${a.id}`, kind: 'ask' as const, text: `等你定 ${label(a)}（${a.task}）：${a.question.slice(0, 120)}`, task: a.task, ask: a.id, code: label(a), ...(a.pending !== null ? { quiet: true } : {}) })),
+      ...tasks.filter(t => !TERMINAL_TASK_STATES.has(t.state) && NEEDS_YOU.has(t.state)).map(t => ({ key: `task:${t.id}:${t.state}`, kind: 'task' as const, text: `${t.id} ${t.state}：${t.title}`, task: t.id })),
+    ]
   }
 
   /**
@@ -77,7 +116,7 @@ export class PanelService {
       nextReminder: (() => { const r = this.store.reminders('pending')[0]; return r ? { at: bjtStamp(r.at_ms), text: r.text } : null })(),
       counts: { asks: asks.length, waiting: x.waitingCount, blocked: open.filter(t => t.state === '受阻').length,
         // G14 ③c：等你定最早一件挂了多久；超过 2 小时状态栏标红（照 Claude Code 看板 T031 的「超 2 小时没回标红」）
-        asksOverdue: asks.filter(q => now - Date.parse(q.created_at) > ASK_OVERDUE_MS).length,
+        asksOverdue: asks.filter(q => q.pending === null && now - Date.parse(q.created_at) > ASK_OVERDUE_MS).length,
         asksOldestMin: asks.length ? Math.round((now - Math.min(...asks.map(q => Date.parse(q.created_at)))) / 60_000) : null },
       members: this.store.listSessions().filter(s => s.role === 'exec' && s.status === 'active').map(s => ({
         id: s.id, title: s.title, live: this.core.port.status(s.id),
@@ -121,6 +160,7 @@ export class PanelService {
   }
 
   thread(task: string | null) {
+    const late = new Set(this.answers.undelivered().map(x => x.id))
     if (task !== null && !this.store.getTask(task)) throw new PanelError('not_found', `没有任务 ${task}`)
     const items: Array<{ kind: string; at: string; atMs: number; [k: string]: unknown }> = []
     // 时间线编号 no：统一用 events 表的 seq（一个命名空间，不和等你定 #N、任务号撞）。
@@ -134,7 +174,7 @@ export class PanelService {
     for (const m of this.store.messagesFor(task)) items.push({ kind: 'message', no: msgNo.get(m.key) ?? null, at: bjtStamp(m.at_ms), atMs: m.at_ms, from: m.from_id, to: m.to_id, mode: m.mode, text: m.text })
     if (task !== null) {
       for (const e of evs) if (!HIDDEN_EVENTS.has(e.type) && e.type !== 'ask/open') { const t = Date.parse(e.at); items.push({ kind: 'event', no: e.seq, at: bjtStamp(t), atMs: t, type: e.type, session: e.session, data: JSON.parse(e.data) }) }
-      for (const a of this.store.asksFor(task)) { const t = Date.parse(a.created_at); items.push({ kind: 'ask', no: askNo.get(a.id) ?? null, at: bjtStamp(t), atMs: t, id: a.id, code: a.code, question: a.question, options: JSON.parse(a.options), state: a.state, answer: a.answer }) }
+      for (const a of this.store.asksFor(task)) { const t = Date.parse(a.created_at); items.push({ kind: 'ask', no: askNo.get(a.id) ?? null, at: bjtStamp(t), atMs: t, id: a.id, code: a.code, question: a.question, options: JSON.parse(a.options), state: a.state, answer: a.answer, undelivered: late.has(a.id), ...askView(a, this.clock()) }) }
       for (const x of this.attrib.turnsForTask(task)) items.push({ kind: 'turn', at: x.at, atMs: x.atMs, session: x.session, turn: x.turn, role: x.role, layer: x.layer, why: x.why, excerpt: x.excerpt })
     }
     items.sort((x, y) => x.atMs - y.atMs)
@@ -221,9 +261,9 @@ export class PanelService {
     return out
   }
   /** G6-3 Q 索引：本项目所有等你定（编号 → 问题、所属任务、是否已定）。 */
-  askIndex(): Record<string, { task: string; question: string; state: string; answer: string | null; at: string }> {
+  askIndex(): Record<string, { task: string; question: string; state: string; answer: string | null; closedBy: string | null; replacedBy: string | null; at: string }> {
     const rows = this.store.db.prepare('SELECT * FROM asks WHERE code IS NOT NULL ORDER BY id').all() as any[]
-    return Object.fromEntries(rows.map(a => [a.code, { task: a.task, question: a.question, state: a.state, answer: a.answer, at: bjtStamp(Date.parse(a.created_at)) }]))
+    return Object.fromEntries(rows.map(a => [a.code, { task: a.task, question: a.question, state: a.state, answer: a.answer, closedBy: a.state === 'answered' ? a.closed_by : null, replacedBy: a.replaced_by ?? null, at: bjtStamp(Date.parse(a.created_at)) }]))
   }
   /** G6-3 未入编：项目里用别的预设建、还没进花名册的会话（session/unenrolled 事件，后来入编了的不算）。 */
   unenrolled(): Array<{ session: string; at: string; preset: string | null }> {
@@ -275,7 +315,9 @@ export class PanelService {
       all.push(u.by)
       if (u.summary.calls) sessions[s.id] = u.summary
     }
-    return { supported: true, currency, sessions, total: summarizeUsage(mergeUsage(all), k => this.core.priceByKey(k)) }
+    // G30：整理记忆不进任何会话，单独记的账也算进合计
+    const d = this.opts.dream?.usage(); if (d?.by.size) all.push(d.by)
+    return { supported: true, currency, sessions, ...(d && (d.by.size || d.maybe) ? { dream: { ...summarizeUsage(d.by, k => this.core.priceByKey(k)), maybe: d.maybe } } : {}), total: summarizeUsage(mergeUsage(all), k => this.core.priceByKey(k)) }
   }
 
   // ---------------- 写 ----------------
@@ -283,27 +325,25 @@ export class PanelService {
     const now = this.clock()
     switch (a.action) {
       case 'answer': {
-        const ask = this.store.getAsk(a.ask)
-        if (!ask) throw new PanelError('not_found', `没有 #${a.ask}`)
-        if (ask.state !== 'open') throw new PanelError('closed', `#${a.ask} 已经回答过了`)
-        this.store.answerAsk(a.ask, a.answer, bjtIso(now))
-        const label = ask.code ?? `#${a.ask}`
-        // G11-1：负责这件任务的在岗成员直接收答案；总管只留一条 inject（不叫醒，下次醒来看得到）
-        const member = this.talkTo(ask.task)
-        if (member !== this.core.masterId) {
-          this.store.addEvent({ at: bjtIso(now), task: ask.task, type: 'ask/answered', data: { id: a.ask, answer: a.answer, to: member } })
-          this.core.markUserOpened(member) // 答案开的这一轮算用户开的：成员接着干、不回报也不叫醒总管
-          this.core.systemNotify({ key: `answer:${a.ask}`, to: member, task: ask.task, mode: 'followup', label: '回答等你定',
-            text: `用户在看板回答了等你定 ${label}（@${ask.task}）。\n问题：${ask.question}\n回答：${a.answer}\n按这个答案继续；要总管知道的照常用 master_report 回报。` })
-          try { this.core.systemNotify({ key: `answer-note:${a.ask}`, to: this.core.masterId, task: ask.task, mode: 'inject', label: '回答等你定',
-            text: `用户在看板回答了等你定 ${label}（@${ask.task}）：${a.answer}。已直接转给 ${member}，不用你转。` }) } catch { /* 限频：成员那边已经收到 */ }
-          return { ok: true, to: member }
-        }
-        this.store.addEvent({ at: bjtIso(now), task: ask.task, type: 'ask/answered', data: { id: a.ask, answer: a.answer, to: this.core.masterId } })
-        const requestId = `panel-${now}-${Math.random().toString(36).slice(2, 8)}`
-        await this.port.promptUser(this.core.masterId, requestId, [{ type: 'text', text: `【来自看板｜回答等你定 ${ask.code ?? `#${a.ask}`}（@${ask.task}）】\n问题：${ask.question}\n回答：${a.answer}` }])
-        this.record(requestId, ask.task, `回答 #${a.ask}：${a.answer}`, now)
-        return { ok: true, requestId, to: this.core.masterId }
+        try { return await this.answers.choose(a.ask, a.answer) } catch (e) { if (e instanceof AnswerError) throw new PanelError(e.code, e.message); throw e }
+      }
+      // G28：还没发出的撤回，回到没选的样子
+      case 'answer-undo': {
+        try { return this.answers.undo(a.ask) } catch (e) { if (e instanceof AnswerError) throw new PanelError(e.code, e.message); throw e }
+      }
+      // G30：做梦
+      case 'dream-switch': case 'dream-model': case 'dream-run': case 'dream-apply': case 'dream-dismiss': case 'dream-undo': case 'dream-protect': {
+        const d = this.opts.dream; if (!d) throw new PanelError('bad_state', '这里没有记忆可整理')
+        try {
+          if (a.action === 'dream-switch') d.toggle(a.on)
+          else if (a.action === 'dream-model') d.setModel(a.model)
+          else if (a.action === 'dream-run') { if (d.busy) return { ok: true, already: true }; void d.start('manual') } // 不等它：要一两分钟，看板自己会刷新
+          else if (a.action === 'dream-apply') return { ok: true, ...d.apply(a.id, a.picks) }
+          else if (a.action === 'dream-dismiss') d.dismiss(a.id)
+          else if (a.action === 'dream-undo') return { ok: true, ...d.undo(a.id) }
+          else d.protect(a.name, a.on)
+          return { ok: true }
+        } catch (e) { if (e instanceof DreamError) throw new PanelError(e.code, e.message); throw e }
       }
       case 'done': case 'cancel': {
         try { return { ok: true, ...this.core.userCloseTask(a.task, a.action === 'done' ? '完成' : '取消', a.note) } }
@@ -356,7 +396,7 @@ export class PanelService {
         catch (e) { if (e instanceof ToolInputError) throw new PanelError('bad_input', e.message); throw e }
       }
       // G8：暂停 / 恢复在入口里处理（要删建宿主定时任务），不该走到这里
-      case 'pause': case 'resume': throw new PanelError('bad_state', '暂停 / 恢复要经入口处理')
+      case 'pause': case 'resume': case 'stop-all': case 'continue-all': throw new PanelError('bad_state', '暂停 / 恢复 / 全部停下 / 继续要经入口处理')
     }
   }
 

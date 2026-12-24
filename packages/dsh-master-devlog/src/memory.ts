@@ -29,7 +29,9 @@ const MEM_NAME = /^[a-z0-9]+(?:-[a-z0-9]+){0,9}$/
 
 export interface DevlogRow { slug: string; at: string; at_ms: number; file: string; hook: string; tags: string; files_touched: string; depth: Depth; session: string | null; task: string | null; turn_key: string | null; related: string; memories: string }
 export interface DecisionRow { seq: number; at: string; decision: string; reasoning: string; context_slug: string; supersedes: number | null; line: string }
-export interface MemoryRow { name: string; type: MemoryType; description: string; file: string; links: string; created_at: string; updated_at: string; versions: number }
+export interface MemoryRow { name: string; type: MemoryType; description: string; file: string; links: string; created_at: string; updated_at: string; versions: number; stale: string | null }
+/** G30：一条记忆当时的样子（库里的行 + 文件原文），撤销时照它写回去。 */
+export interface MemorySnap { row: MemoryRow; raw: string }
 export interface Prior { slug: string; line: string; reason: string; decisions: string[]; memories: string[] }
 
 export interface DevlogInput {
@@ -50,8 +52,8 @@ export function samePath(a: string, b: string): boolean {
 export class MemoryLayer {
   readonly db: MemoryDb
   readonly docs: ManagedDocs
-  constructor(opts: { dbFile: string; docsRoot: string; clock: Clock }, private readonly clock: Clock = opts.clock) {
-    this.db = new MemoryDb(opts.dbFile)
+  constructor(opts: { dbFile: string; docsRoot: string; clock: Clock; maxVersion?: number }, private readonly clock: Clock = opts.clock) {
+    this.db = new MemoryDb(opts.dbFile, opts.maxVersion === undefined ? {} : { maxVersion: opts.maxVersion })
     this.docs = new ManagedDocs(opts.docsRoot, this.db, () => bjtIso(this.clock()))
   }
   close(): void { this.db.close() }
@@ -213,7 +215,7 @@ export class MemoryLayer {
     const run = () => {
       const old = this.getMemory(name)
       this.docs.write(file, ['---', `name: ${name}`, `description: ${description}`, 'metadata:', `  type: ${input.type}`, '---', '', body, ''].join('\n'), 'memory')
-      if (old) this.db.run('UPDATE memories SET type = ?, description = ?, links = ?, updated_at = ?, versions = versions + 1 WHERE name = ?', input.type, description, JSON.stringify(links), at, name)
+      if (old) this.db.run('UPDATE memories SET type = ?, description = ?, links = ?, updated_at = ?, versions = versions + 1, stale = NULL WHERE name = ?', input.type, description, JSON.stringify(links), at, name)
       else this.db.run('INSERT INTO memories(name, type, description, file, links, created_at, updated_at) VALUES(?,?,?,?,?,?,?)', name, input.type, description, file, JSON.stringify(links), at, at)
       this.log(old ? 'memory/update' : 'memory/add', { name, type: input.type }, input.session)
       this.renderMemoryIndex()
@@ -221,11 +223,53 @@ export class MemoryLayer {
     }
     return ownTx ? this.db.tx(run) : run()
   }
-  private renderMemoryIndex(): void {
-    this.docs.write('memory/MEMORY.md', ['# Memory Index', '', ...this.listMemories().map(m => `- [${m.name}](${path.basename(m.file)}) — ${m.type} · ${m.description}`)].join('\n') + '\n', 'index')
+  // ---- G30：做梦用的整理（不删任何一条：合并掉的、过时的只打标记，文件和行都还在）----
+  /** 正文（不含 frontmatter）。 */
+  memoryBody(name: string): string | undefined {
+    const m = this.getMemory(name); const t = m && this.docs.read(m.file)
+    return t === undefined ? undefined : t.replace(/^---\n[\s\S]*?\n---\n/, '').trim()
   }
+  memorySnap(name: string): MemorySnap | undefined {
+    const row = this.getMemory(name); const raw = row && this.docs.readRaw(row.file)
+    return row && raw !== undefined ? { row: { ...row }, raw } : undefined
+  }
+  /** 标过时：索引和常驻摘要里不再列，文件头写原因；memory_search 仍搜得到。以后有人重写这条，标记自动去掉。 */
+  memoryStale(name: string, why: string): void {
+    const m = this.getMemory(name); const raw = m && this.docs.read(m.file)
+    if (!m || raw === undefined) throw new MemoryInputError(`没有记忆 ${name}`)
+    const reason = why.replace(/\s+/g, ' ').trim().slice(0, 200)
+    if (!reason) throw new MemoryInputError('标过时要写原因')
+    this.docs.write(m.file, raw.replace(/^(---\n[\s\S]*?)\n---\n/, (_x, head: string) => `${head.replace(/\n  stale: [^\n]*/g, '')}\n  stale: ${reason}\n---\n`), 'memory')
+    this.db.run('UPDATE memories SET stale = ?, updated_at = ?, versions = versions + 1 WHERE name = ?', reason, bjtIso(this.clock()), name)
+    this.log('memory/stale', { name, why: reason }); this.renderMemoryIndex()
+  }
+  /** 照快照写回去（撤销）。版本号接着往上加，不倒退。 */
+  memoryRestore(s: MemorySnap): void {
+    const cur = this.getMemory(s.row.name); if (!cur) throw new MemoryInputError(`没有记忆 ${s.row.name}`)
+    this.docs.write(cur.file, s.raw, 'memory')
+    this.db.run('UPDATE memories SET type = ?, description = ?, links = ?, updated_at = ?, stale = ?, versions = versions + 1 WHERE name = ?', s.row.type, s.row.description, s.row.links, s.row.updated_at, s.row.stale, s.row.name)
+    this.log('memory/restore', { name: s.row.name }); this.renderMemoryIndex()
+  }
+  /** 一批改动：库和文件要么全改、要么全不改。mark 和改动在同一个事务里写进日志，开机收尾时凭它知道做完没有。 */
+  memoryBatch<T>(mark: { type: string; key: string }, fn: () => T): T {
+    return this.docs.batch(() => this.db.tx(() => { const r = fn(); this.log(mark.type, { key: mark.key }); return r }))
+  }
+  batchDone(mark: { type: string; key: string }): boolean {
+    return this.db.all<{ data: string }>('SELECT data FROM log WHERE type = ?', mark.type).some(r => { try { return J<{ key?: string }>(r.data).key === mark.key } catch { return false } })
+  }
+  /** 改到一半进程没了：库已经自己回滚，文件可能写了一部分 ⇒ 照快照写回，索引重新生成。 */
+  memoryHeal(snaps: MemorySnap[]): void {
+    for (const s of snaps) if (this.docs.readRaw(s.row.file) !== s.raw) this.docs.putRaw(s.row.file, s.raw)
+    this.docs.putRaw('memory/MEMORY.md', this.memoryIndexFile()); this.renderMemoryIndex()
+  }
+  private memoryIndexFile(): string {
+    const all = this.listMemories(); const old = all.filter(m => m.stale)
+    return ['# Memory Index', '', ...all.filter(m => !m.stale).map(m => `- [${m.name}](${path.basename(m.file)}) — ${m.type} · ${m.description}`),
+      ...(old.length ? ['', '## 已过时', '', ...old.map(m => `- [${m.name}](${path.basename(m.file)}) — ${m.stale}`)] : [])].join('\n') + '\n'
+  }
+  private renderMemoryIndex(): void { this.docs.write('memory/MEMORY.md', this.memoryIndexFile(), 'index') }
   memoryIndexText(max = 40): string {
-    return this.listMemories().slice(0, max).map(m => `- ${m.name}（${m.type}）— ${m.description}`).join('\n')
+    return this.listMemories().filter(m => !m.stale).slice(0, max).map(m => `- ${m.name}（${m.type}）— ${m.description}`).join('\n')
   }
 
   // ---------------- 回忆 ----------------
@@ -240,17 +284,17 @@ export class MemoryLayer {
     const decisions = this.db.all<DecisionRow>('SELECT * FROM decisions ORDER BY seq').filter(d => slugs.has(d.context_slug) || (term && (d.decision + d.reasoning).toLowerCase().includes(term)))
     const memories = this.listMemories().filter(m => J<string[]>(m.links).some(l => slugs.has(l)) || (term && (m.name + m.description).toLowerCase().includes(term)))
     this.log('recall', { term, files, hits: rows.length }, q.session)
-    return { devlog: rows.map(r => `${this.indexLine(r)}  （${r.file}）`), decisions: decisions.map(d => `#${d.seq} ${d.line}`), memories: memories.map(m => `${m.name}（${m.type}）— ${m.description}  （${m.file}）`) }
+    return { devlog: rows.map(r => `${this.indexLine(r)}  （${r.file}）`), decisions: decisions.map(d => `#${d.seq} ${d.line}`), memories: memories.map(m => `${m.name}（${m.type}）— ${m.stale ? `〔已过时：${m.stale}〕` : ''}${m.description}  （${m.file}）`) }
   }
   memorySearch(term: string): string[] {
     const t = (term ?? '').trim().toLowerCase()
     if (!t) throw new MemoryInputError('term 不能为空')
-    return this.listMemories().filter(m => (m.name + m.description + (this.docs.read(m.file) ?? '')).toLowerCase().includes(t)).map(m => `${m.name}（${m.type}）— ${m.description}  （${m.file}）`)
+    return this.listMemories().filter(m => (m.name + m.description + (this.docs.read(m.file) ?? '')).toLowerCase().includes(t)).map(m => `${m.name}（${m.type}）— ${m.stale ? `〔已过时：${m.stale}〕` : ''}${m.description}  （${m.file}）`)
   }
 
   private prior(r: DevlogRow, reason: string): Prior {
     const decisions = this.db.all<DecisionRow>('SELECT * FROM decisions WHERE context_slug = ? ORDER BY seq', r.slug).map(d => d.line)
-    const memories = this.listMemories().filter(m => J<string[]>(m.links).includes(r.slug) || J<string[]>(r.memories).includes(m.name)).map(m => `${m.name} — ${m.description}`)
+    const memories = this.listMemories().filter(m => !m.stale).filter(m => J<string[]>(m.links).includes(r.slug) || J<string[]>(r.memories).includes(m.name)).map(m => `${m.name} — ${m.description}`)
     return { slug: r.slug, line: this.indexLine(r), reason, decisions, memories }
   }
   /** 自动推送 ①：要改的文件以前碰过吗。 */
@@ -317,7 +361,7 @@ export class MemoryLayer {
       '## 记忆层摘要（dsh-master 自动注入；完整内容用 devlog_recall / memory_search 查）',
       rows.length ? `最近的 devlog：\n${rows.slice(0, opts.recent ?? 15).map(r => `- [${bjtStamp(r.at_ms)}] ${r.slug} — ${r.hook.slice(0, 80)}`).join('\n')}` : '',
       freq.size ? `高频 tag：${[...freq].map(([t, c]) => `${t}(${c})`).join('、')}` : '',
-      this.listMemories().length ? `记忆索引：\n${this.memoryIndexText()}` : '',
+      this.memoryIndexText() ? `记忆索引：\n${this.memoryIndexText()}` : '',
     ].filter(Boolean)
     const text = parts.join('\n\n')
     const max = opts.maxChars ?? 6000

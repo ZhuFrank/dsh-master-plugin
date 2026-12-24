@@ -24,7 +24,7 @@ it('G11-1：直接对话、看板回答等你定，总管请求数都是 +0；�
   const base = path.join(E2E_WORK, `g11-${Date.now()}`)
   const alpha = gitRepo(path.join(base, 'alpha'))
   const sb = await createSandbox({ name: 'g11-direct', root: E2E_SANDBOX, plugins: [path.join(ROOT, 'packages/dsh-master')],
-    pluginConfig: { idleGraceMs: 2000, fakeFreeGb: 32, scheduleEverySeconds: 0, patrol: { intervalMs: 3_600_000 } } })
+    pluginConfig: { askUndoMs: 0, idleGraceMs: 2000, fakeFreeGb: 32, scheduleEverySeconds: 0, patrol: { intervalMs: 3_600_000 } } })
   cleanups.push(() => sb.dispose())
   await sb.start()
   const quiet = () => sb.waitFor('假模型安静', async () => { const n = sb.mock.requests().length; await sleep(2500); return sb.mock.requests().length === n })

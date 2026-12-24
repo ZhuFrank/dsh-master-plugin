@@ -2,6 +2,50 @@
 
 Earlier versions (0.1.0 – 0.2.3): see the notes on each [GitHub Release](https://github.com/ZhuFrank/dsh-master-plugin/releases).
 
+## 0.3.0
+
+### Added
+- **Works with DSH 0.3.x** as well as 0.2.x, from one package. DSH 0.3.0 itself is still a pre-release.
+- **Stop everything / continue**: one red button interrupts the master, its members and their subagents; no model is called
+  until you press continue, also across DSH restarts. The confirmation says which project stops and which keep running.
+- **"Needs you" cards**: a recommended option, your own answer (Enter while an input method is composing does not send),
+  and 10 seconds to undo before the answer goes out. New setting `askUndoMs` (default `10000`; `0` sends at once).
+  An answer that DSH dropped because it was closed before the session read it is sent again on the next start.
+- **`master_ask_withdraw`**, and `recommend` / `replaces` on `master_ask_user`.
+- **Notifications without the board open**, for all projects at once, with a total next to the left-hand entry.
+- **Dreaming (memory clean-up)**, off by default because it costs model tokens. When on, at most once a day it sends the
+  project's memories and recent dev log entries (at most 40,000 characters, no conversations) to a model, which suggests
+  merging, shortening or marking memories outdated. Applied only after you click, with a backup and one-step undo. The
+  cost of each run is shown and counted in the project total. If it wants to mark more than half of what it read as
+  outdated, those boxes start unticked.
+- An answer that could not be delivered is marked "还没送到" (not delivered yet) on the board and retried with growing
+  pauses; if the member's session was deleted, the answer goes to the master instead.
+
+### Changed
+- **The board loads faster in projects with many tasks**: looking up a task's events now uses an index.
+- `master_ask_user` says what to put in `task` when no task exists yet, and the error suggests a free number.
+- When a master turn touches several tasks equally, the turn is filed under the one that came first.
+- The project database goes to version 11 and the memory database to version 2. The plugin saves full copies first
+  (`master.db.pre-v11.bak`, `memory.db.pre-v2.bak`), and older plugin versions can still open the upgraded databases.
+  Press "continue" before going back to 0.2.7 if a project is stopped.
+
+### Fixed
+- **Reports no longer open one turn each after the master was busy.** They showed up as "queued messages" and DSH's
+  busy-send setting could not change that. They now join the turn the master is in. Same for idle and due reminders,
+  patrol findings and the end of its own heavy jobs. What it had not read when DSH closed is delivered again, once.
+- **The guard covers the new tools in DSH 0.3.x.** `apply_patch` (given to members by default) went past the state-folder,
+  credential and claimed-file checks, because its paths are inside the patch text. Tools
+  that run their own programs (computer use `cua_run_code`, on by default in DSH 0.3.0, plus `run_code` and `workflow`)
+  are now refused to the master and members unless you set `allowProgramTools: true`. Text typed into terminals and tools
+  the plugin has never seen are checked too.
+- A command with a malformed bracket range (`cat a[z-a].md`) no longer makes the guard itself fail the call.
+- "Only what needs me" counts questions whose task does not exist yet, like the status bar does.
+- **Board buttons no longer fail behind a reverse proxy that writes the default port into `Host`** (`example.com:443`
+  over https, `example.com:80` over http). They answered "origin 不是本服务". Other ports, other hosts and cross-site
+  requests are still refused.
+- **The README now explains how to upgrade**: `dsh plugin --profile web add dsh-master@latest`, then restart `dsh web`.
+  Without `@latest` an installed older version stays as it is.
+
 ## 0.2.7
 
 Thanks to [nimeizina](https://github.com/nimeizina) for [issue #4](https://github.com/ZhuFrank/dsh-master-plugin/issues/4):
@@ -157,6 +201,35 @@ the model picker in DSH uses) is avoided on purpose: it also saves the choice as
 # 更新记录
 
 更早的版本（0.1.0 – 0.2.3）：见各个 [GitHub Release](https://github.com/ZhuFrank/dsh-master-plugin/releases) 的说明。
+
+## 未发布（支持 DSH 0.3.0 那一版的再下一版）
+
+### 新增
+- **全部停下 / 继续**：一个红色按钮，中断总管、成员和它们开的子代理；点「继续」之前一次模型都不调，重启 DSH 也一样。确认框写明停的是哪个项目、哪些项目照常跑。
+- **「等你定」卡片**：标出总管推荐哪个；能自己写答案（输入法选词时按回车不会发出去）；选了以后 10 秒才发，这段时间可以撤回。新配置 `askUndoMs`（默认 `10000`，`0` = 马上发）。
+  答案发出去了、对方还没读 DSH 就关了的，下次打开会补发。
+- 总管新工具 **`master_ask_withdraw`**；`master_ask_user` 多了 `recommend`、`replaces`。
+- **看板没开着也能通知**，所有项目一起管；左侧「总管看板」旁边显示一共几件。
+- **做梦（整理记忆）**，默认关：建议合并、缩短、标过时，你点了才改，改前备份、能撤销最近一次。每次花多少写明，并算进项目合计。
+- 答案没送到的，看板写明「还没送到」，隔一会儿再试，越等越久；成员的会话已经删掉的，改交给总管。
+
+### 改了
+- 状态库升到第 10 版，记忆库升到第 2 版；升级前插件会各留一份完整备份（`master.db.pre-v10.bak`、`memory.db.pre-v2.bak`），旧版插件也还能打开升级后的库。
+
+### 修了
+- 「只看等我」的数把还没建任务的提问也算进去，和状态栏对得上。
+
+## 未发布（下一版，支持 DSH 0.3.0）
+
+### 新增
+- **支持 DSH 0.3.x**，同一个包也照样支持 0.2.x。
+
+### 改了
+- **任务多的项目，看板刷新更快。** 以前每次刷新，查每个任务的事件都要把整张事件表读一遍，现在走索引。状态库升到第 7 版；升级前插件会先留一份完整备份（`master.db.pre-v7.bak`），旧版插件也还能打开升级后的库。
+
+### 修了
+- **反向代理把默认端口写进 `Host` 时，看板按钮不再报错**（https 的 `example.com:443`、http 的 `example.com:80`）。以前会回「origin 不是本服务」。别的端口、别的主机、跨站请求照样拒绝。
+- **README 写清楚了怎么升级**：`dsh plugin --profile web add dsh-master@latest`，然后重启 `dsh web`。不写 `@latest`，已经装着的旧版不会变。
 
 ## 0.2.7
 

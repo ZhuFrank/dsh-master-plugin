@@ -94,7 +94,7 @@ describe('G6-3 闸门 / Q 索引（服务端）', () => {
     await s.tool('master', 'master_dispatch')({ task: 'L1106-1', kind: 'light', title: 't', to: 'a', text: 'x' })
     const { code, id } = await s.core.askUser({ task: 'L1106-1', question: '要吗？' })
     expect(s.panel.askIndex()[code]).toMatchObject({ task: 'L1106-1', question: '要吗？', state: 'open' })
-    s.store.answerAsk(id, '要', new Date().toISOString())
+    s.store.closeAsk(id, { answer: '要', by: 'user', at: new Date().toISOString() })
     expect(s.panel.askIndex()[code]).toMatchObject({ state: 'answered', answer: '要' })
   })
 })

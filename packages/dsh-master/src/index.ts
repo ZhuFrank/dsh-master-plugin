@@ -15,24 +15,25 @@ import { execFileSync } from 'node:child_process'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { MemoryLayer } from 'dsh-master-devlog'
 import { Store } from './store.ts'
-import { Delivery, SOURCE_KIND } from './delivery.ts'
+import { Delivery, SOURCE_KIND, messageIdOf } from './delivery.ts'
 import { Core, ToolInputError, TERMINAL_TASK_STATES, MASTER_ID, type ToolSpec } from './core.ts'
 import { DshPorts, PRESET_IDS } from './dsh-port.ts'
 import { toolOutput } from './tool-output.ts'
 import { pausedInfo, setPaused } from './pause.ts'
+import { stoppedInfo, setStopped, isQuiet, installStopGate, rosterOwner, cancelAll, wake, inboxRows, restore, settleHeld, wakes, ForegroundCalls } from './stop.ts'
 import { resolveLegacyMode, masterPresetOf, stillSelected, type LegacyMode } from './release-defaults.ts'
-import { guardDecision, bashWriteTargets, fileToolTarget, effectiveCwd } from './guard.ts'
-import { pwshWriteTargets } from './guard-pwsh.ts'
+import { checkCall, fileToolTargets } from './guard.ts'
 import { denyText, fsConflict, CONFLICT_HINT, rel as relPath } from './claims.ts'
 import { waitService } from './services.ts'
 import { tryStateLock, takeoverReasonText } from './lock.ts'
 import { applyLocked } from './locked-mode.ts'
 import { systemClock, bjtIso, bjtStamp } from './time.ts'
-import { rolePrompt } from './prompts.ts'
+import { rolePrompt, pausedSection, CONTINUE_TEXT } from './prompts.ts'
 import { Patrol } from './patrol.ts'
+import { Dream, DREAM_LIMITS } from './dream.ts'
 import { HeavyQueue, LOG_READ_HINT } from './heavy.ts'
 import { FilePushGate, topicPriors, scheduleStep, isSafetyNetDelivery } from './recall-push.ts'
-import { PanelService, PanelError } from './panel-service.ts'
+import { PanelService, ANSWER_UNDO_MS, PanelError } from './panel-service.ts'
 import { validateAction, checkPost, readLimited, drain, PANEL_LIMITS } from './panel-api.ts'
 import { Attribution } from './attrib.ts'
 import { doctor } from './doctor.ts'
@@ -41,11 +42,11 @@ import { MasterNowTracker } from './status-bar.ts'
 import { schedEntries, schedCreateEvery, schedDelete, normEntry } from './schedule-compat.ts'
 import { ProjectRegistry, projectPaths, memberPrefixOf, projectDotDir, findProjectRoot, gitExclude, claimOwner, type ProjectRow } from './projects.ts'
 import { HOST_MODEL_SELECTION_PATH, NO_ALLOWED_MODELS } from './model-hints.ts'
-import type { Price, PricingConfig } from './cost.ts'
+import { costOf, type Price, type PricingConfig } from './cost.ts'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export const name = 'dsh-master'
-export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'tools', 'webServer', 'connection', 'permissionPresets', 'systemPrompt']
+export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'tools', 'webServer', 'connection', 'permissionPresets', 'systemPrompt', 'llm'] // G24：llm 给 0.3.0 上自己算模型目录用（0.2.1 起各版本都有）
 
 export interface Config {
   /** G11-1 消息直送（默认开）：用户在成员会话里直接说话不叫醒总管、看板「回答等你定」直投负责成员、巡检报要紧的直接对话。false ⇒ 旧行为。 */
@@ -54,11 +55,19 @@ export interface Config {
   masterCwd?: string
   idleGraceMs?: number
   pumpIntervalMs?: number
+  /** G28：看板上选了答案以后多久才发出（毫秒，默认 10000；0 = 马上发，不能撤回） */
+  askUndoMs?: number
+  /** G30：整理记忆的上限（测试、特殊情况才改）：everyMs 隔多久、timeoutMs 等多久、inputChars 最多给模型多少字 */
+  dream?: Partial<typeof DREAM_LIMITS>
+  /** G27：点「全部停下」后等会话静下来多久（毫秒，默认 8000）；到点还在跑的在看板上写明。 */
+  stopWaitMs?: number
   permissionPreset?: string
   /** G7：只有总管能读的目录，默认 [$DSH_HOME/logs]。 */
   secretPaths?: string[]
   /** G18：再加几个凭据文件 / 目录（任何会话都不能读写，总管也不行）。默认的 $DSH_HOME/.credentials.yaml、$DSH_HOME/.env、$DSH_HOME/liveshare 总是在，这里只能加不能减（改过凭据插件 path 的把新位置加进来）。 */
   credentialPaths?: string[]
+  /** G33-1：总管和成员能不能用自己跑程序的工具（cua_run_code 电脑操作，DSH 0.3.0 起默认开着；run_code；workflow）。默认不能：守卫看不到程序里在读写什么。 */
+  allowProgramTools?: boolean
   /** G7 ④：项目总管的权限预设。默认 danger-full-access（完全权限，Frank 11-07 #427 定）；写 workspace-write 就收窄成「工作区内修改」。 */
   projectMasterPreset?: string
   /** G6-4：项目成员的权限预设（默认 workspace-write：只写项目根，往外写弹等你批）。 */
@@ -114,6 +123,8 @@ export interface Unit {
   project?: ProjectRow
   store: Store
   mem: MemoryLayer
+  /** G30：整理记忆（做梦） */
+  dream: Dream
   delivery: Delivery
   core: Core
   attrib: Attribution
@@ -189,12 +200,15 @@ export function apply(ctx: any, config: Config = {}): void {
     logDir: path.join(stateDir, 'heavy'),
     ...(config.fakeFreeGb !== undefined ? { freeGb: () => config.fakeFreeGb! } : {}),
     ...(config.heavySkipAhead === false ? { skipAhead: false } : {}),
+    hold: session => { const u = unitOf(session); return !!u && !!stoppedInfo(u.store) }, // G27
     // G16：Windows 上重活用 PowerShell 跑 ⇒ 按 pwsh 的规则判；带上调用者的角色和配置（Q5：成员不能借 heavy_run 动 git、读实例日志；产物目录不误拦）
     guard: (command, cwd, session) => {
       const u = unitOf(session)
       const role = session && u ? u.core.roleOf(session) : undefined
       const noGit = !!(u?.project && role === 'exec' && session && !u.store.getMeta(`worktree:${session}`))
-      return guardDecision({ name: process.platform === 'win32' ? 'pwsh' : 'bash', args: { command }, cwd, role }, { protectedPaths: protectedPaths(), allowPaths: allowPaths(), env, noGit, secretPaths, credentialPaths, context: 'heavy' })
+      const { reason, crashed } = checkCall({ name: process.platform === 'win32' ? 'pwsh' : 'bash', args: { command }, cwd, role }, { protectedPaths: protectedPaths(), allowPaths: allowPaths(), env, noGit, secretPaths, credentialPaths, context: 'heavy' }, env)
+      if (crashed) (u ?? units.get(LEGACY)!).store.addEvent({ at: bjtIso(systemClock()), session: session ?? null, type: 'guard/error', data: { tool: 'heavy_run', reason, error: crashed } })
+      return reason
     },
     onDone: job => {
       try { (unitOf(job.session) ?? units.get(LEGACY)!).core.systemNotify({ key: `heavy:${job.id}:${job.state}`, to: job.session, label: '重活结束', text: job.state === 'cancelled' ? `heavy_run #${job.id}「${job.label}」已取消（${(job as any).cancelled_by ?? '未知'} 取消的），没有跑。` : `heavy_run #${job.id}「${job.label}」${job.state === 'done' ? '跑完了' : '失败了'}（${job.start_error ? `启动失败：${job.start_error}` : `exit=${job.exit_code ?? '中断'}`}）。日志：${job.log}${LOG_READ_HINT}` }) }
@@ -204,13 +218,18 @@ export function apply(ctx: any, config: Config = {}): void {
   const waiting = new WaitingTracker(systemClock)
   const masterNow = new MasterNowTracker() // G11-2 状态栏「正在：」（只在内存）
 
+  /** G27：正在把留底的消息补回去的项目。同一条可能既在留底里、又还记着「没投」（刚投给宿主就关了）⇒ 补完再投，投的时候就认得出已经有了。 */
+  const releasing = new Set<string>()
+  /** G32-1：这次 DSH 进程是什么时候起来的（插件重载不算重开：宿主没关，收件箱还在）。 */
+  const processStart = Date.now() - process.uptime() * 1000
   function makeUnit(key: string, store: Store, mem: MemoryLayer, backupDir: string, project?: ProjectRow): Unit {
-    const delivery = new Delivery(store, ports, systemClock, deliveryOpts)
+    const delivery = new Delivery(store, ports, systemClock, { ...deliveryOpts, hold: () => !!stoppedInfo(store) || releasing.has(key) }) // G27：全部停下时、正在补回留底时只排不投
     const u = { key, project, store, mem, delivery, backupDir, pushed: new Map<string, Set<string>>(), filePush: new FilePushGate(file => mem.relatedForFiles([file])) } as Unit
     u.core = new Core(store, delivery, ports, systemClock, { idleGraceMs: config.idleGraceMs ?? 120_000, mem, heavy, directToMember: config.directToMember !== false,
       ...(project ? { masterId: project.master, memberPrefix: memberPrefixOf(project), projectRoot: project.root, memberPreset: config.projectMemberPreset ?? 'workspace-write', masterPreset: masterPresetOf(config) } : {}),
       // G14 ⑧：master_patrol 还返回最近 7 天哪类发现叫醒最多、白叫的占多少
       patrol: async () => ({ findings: u.patrol.findings(), wakeStats: u.core.wakeStats() }), tag: (caller, a) => u.attrib.tag(caller, a),
+      dreamUsage: () => u.dream?.usage().by ?? new Map(),
       doctor: () => ({ problems: doctor(store, mem, { now: systemClock(), backupDir }) }),
       // G8：只有项目单元能暂停（旧单元没有这个工具）
       ...(project ? { pause: (caller: string, reason: string) => pauseUnit(u, caller, reason) } : {}) })
@@ -219,10 +238,15 @@ export function apply(ctx: any, config: Config = {}): void {
     const mine = () => waiting.list().filter(w => { const o = unitOf(w.session); return project ? o === u : (!o || o === u) })
     u.patrol = new Patrol(store, u.core, mem, systemClock, { stallMs: pc.stallMs ?? 2 * 3600_000, longRunMs: pc.longRunMs ?? 3600_000, backupDir, waiting: mine, waitMs: pc.waitMs, reviewStallMs: pc.reviewStallMs ?? 45 * 60_000,
       heavy: () => ({ jobs: heavy.jobs(), free: heavy.memory().free_gb }), heavyStuckMs: pc.heavyStuckMs })
-    u.panel = new PanelService(store, u.core, u.attrib, ports, systemClock)
+    u.dream = new Dream(store, mem, systemClock, { backupDir, log: m => warn('%s', m), complete: (...x) => ports.complete(...x), defaultModel: () => ports.defaultModelKey(),
+      blocked: () => stoppedInfo(store) ? '项目已全部停下，点「继续」以后才能整理' : pausedInfo(store) ? '项目暂停着，恢复以后才能整理' : undefined }, { ...DREAM_LIMITS, ...(config.dream ?? {}) })
+    try { u.dream.recover() } catch (e) { warn('整理记忆收尾 %s：%s', key, String(e)) } // 界面能点之前就收好尾：晚了会把刚点的那次当成「上次跑到一半」
+    u.panel = new PanelService(store, u.core, u.attrib, ports, systemClock, { dream: u.dream, undoMs: config.askUndoMs ?? ANSWER_UNDO_MS })
+    const again = delivery.requeueUnread(processStart); if (again) log('补投 %d 条上次没读到的（%s）', again, key) // G32-1
     store.addEvent({ at: bjtIso(systemClock()), type: 'plugin/start', data: { pid: process.pid, stateDir, unit: key, pending: store.deliveriesByState('pending').length } })
-    ctx.effect(() => () => { try { u.core.dispose() } catch {} ; try { mem.close() } catch {} ; try { store.close() } catch {} })
+    ctx.effect(() => () => { try { u.dream.abort('插件停了') } catch {} ; try { u.core.dispose() } catch {} ; try { mem.close() } catch {} ; try { store.close() } catch {} })
     units.set(key, u)
+    if (project && !stoppedInfo(store) && store.heldSessions().length) releasing.add(key) // 上次「继续」到一半：开机补完之前先别投
     return u
   }
   const legacy = makeUnit(LEGACY, legacyStore, legacyMem, path.join(stateDir, 'backups'))
@@ -243,18 +267,41 @@ export function apply(ctx: any, config: Config = {}): void {
   }
   if (config.projects !== false) for (const p of registry.list()) { try { openUnit(p) } catch (e) { warn('打开项目 %s 失败：%s', p.id, String(e)) } }
 
+  // ---- G27：全部停下的闸。要在任何一轮开始之前装好（DSH 重启后宿主可能马上恢复会话）----
+  const foreground = new ForegroundCalls()
+  ctx.on('session/event', (session: any, e: any) => foreground.onEvent(String(session?.id), e))
+  // G28：看板答案的那条消息进了对方会话记录，才算送到
+  ctx.on('session/event', (session: any, e: any) => { if (e?.type === 'user/message' && ['user', SOURCE_KIND].includes(e.data?.source?.kind)) { try { unitOf(String(session?.id))?.panel.answers.recorded(String(session.id), { id: e.data.id, rpcId: e.data.source?.rpcId }) } catch (err) { warn('answers recorded: %s', String(err)) } } })
+  // G32-1：插话投的，进了会话记录才算读到
+  ctx.on('session/event', (session: any, e: any) => { if (e?.type === 'user/message' && e.data?.source?.kind === SOURCE_KIND) { try { unitOf(String(session?.id))?.delivery.recorded(String(session.id), String(e.data.id)) } catch (err) { warn('delivery recorded: %s', String(err)) } } })
+  /** 这个会话归哪个停着的项目：花名册里的（关掉的成员也算）和它们开的子代理。 */
+  const stoppedUnitOf = (agent: any): Unit | undefined => {
+    if (!agent) return undefined
+    return unitList().find(u => u.project && stoppedInfo(u.store) && rosterOwner(agent, id => !!u.store.getSession(id), id => ctx.agents.get(id)))
+  }
+  const gate = installStopGate(ctx, { stopped: a => !!stoppedUnitOf(a), warn: s => warn('%s', s),
+    midTurn: m => { const id = String(m?.id ?? ''); return id.startsWith(`${SOURCE_KIND}:`) && unitList().some(u => u.store.getDelivery(id.slice(SOURCE_KIND.length + 1))?.mode === 'steer') }, // G32-1
+    drop: m => isSafetyNetDelivery({ kind: m?.source?.kind, text: textOf(m) }), // 自己的定时保底不留：继续时会重建
+    // 只给花名册里的会话留底：子代理是父会话手上的活，DSH 一关它本来就没了
+    remember: a => { const u = stoppedUnitOf(a); if (u?.store.getSession(a.id)) u.store.hold(a.id, inboxRows(a)) },
+    forget: (a, id) => { stoppedUnitOf(a)?.store.unhold(a.id, id) } })
+
   // ---- 按角色装饰会话：工具 + 系统提示（角色守则 + 记忆层常驻摘要）----
   // Map 不用 WeakMap：插件卸载 / 停用时要能逐个摘掉（智能体销毁时本来就会删掉自己那一项）
   const decorated = new Map<object, Array<() => void>>()
   // G15：插件正在卸载 / 停用。启动链、ensureSchedule 里 await 之后都要看它，别在旧实例死后还往宿主上挂东西、建定时
   let disposed = false
-  const toolDef = (u: Unit, spec: ToolSpec, caller: string) => ({
+  /** G33-1：插件自己注册的工具名（守卫认得出是自己的，正文里提到凭据不拦）。 */
+  const ownTools = new Set<string>()
+  const toolDef = (u: Unit, spec: ToolSpec, caller: string) => (ownTools.add(spec.name), {
     name: spec.name, description: spec.description, parameters: spec.parameters,
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a: unknown, v: unknown) => [{ type: 'text', text: JSON.stringify(v) }] },
     execute: async (args: unknown) => {
       try {
         const out = await spec.run(args, caller)
         if (spec.name.startsWith('master_')) u.core.renderBoard()
+        // G24：关掉的成员当场换成「原身份已结束」（摘掉守则和工具），不用等重启；DSH 0.3.0 会把这次变化补发给它
+        if (spec.name === 'master_close' && (out as any)?.closed) { try { const ag = ctx.agents.get((out as any).id); if (ag) { undecorate(ag); decorate(ag) } } catch (e) { warn('关闭后换装饰失败：%s', String(e)) } }
         try { u.attrib.onTool(caller, spec.name, args) } catch (e) { warn('attrib tool: %s', String(e)) }
         // G7 ⑥：输出声明的是对象，宿主会校验；不是对象的包一层（master_sessions 曾经返回数组，每次都报 invalid output）
         return toolOutput(out)
@@ -262,11 +309,33 @@ export function apply(ctx: any, config: Config = {}): void {
       catch (e) { if (e instanceof ToolInputError) throw new Error(e.message); throw e }
     },
   })
+  /**
+   * G24：DSH 0.3.0 把会话开头的系统提示冻结，中途只追加「某段已更新 / 不再适用」的提醒；而且只对这次运行里挂过又摘掉的段发「不再适用」。
+   * ⇒ 以前当过总管 / 成员、现在已关闭（或旧单元已存档）的会话，重启后插件不再挂守则段，宿主就不知道要撤，旧守则会一直留在它的上下文里。
+   * 这类会话（只限插件库里有记录的）改挂一段很短的「原身份已不再适用」，宿主会把它当成同名段的更新补发。0.2.x 上就是多一句说明，无害。
+   */
+  const retireRole = (agent: any, u: Unit | undefined) => {
+    let text: string | undefined
+    // unitOf 只认在册（active）的会话 ⇒ 关掉的成员要自己按「库里有这条会话」找回所属单元（存档的旧单元走下面那支）
+    u ??= liveUnits().find(x => x.store.getSession(agent.id))
+    if (u) {
+      const row = u.store.getSession(agent.id)
+      if (row) text = `# dsh-master：这个会话原来的${row.role === 'master' ? '总管' : '成员'}身份已结束\n这个会话（${agent.id}）在 dsh-master 里已经关闭（状态：${row.status}）。之前「你是${row.role === 'master' ? '总管' : '成员'}」那段守则不再适用：你没有 master_* 工具，插件也不再给你投递、提醒；不要再派活、回报或改任务状态。用户直接找你时照常对话。`
+    } else if (legacyArchived && legacy.core.roleOf(agent.id)) {
+      const role = legacy.core.roleOf(agent.id)
+      text = `# dsh-master：这个会话属于已存档的旧单元\n这个会话（${agent.id}）原来是 dsh-master 旧单元的${role === 'master' ? '总管' : '执行会话'}，旧单元已存档（只读）。之前那段守则不再适用：你没有 master_* 工具，插件也不再给你投递、提醒、定时巡检。用户第一次找你时会收到一条详细说明（新总管在哪）。`
+    }
+    if (!text || typeof agent.ctx?.systemPrompt?.section !== 'function') return
+    const disposers: Array<() => void> = []
+    decorated.set(agent, disposers)
+    try { disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-master-role', order: 9000, interpolate: false, text: () => text })) }
+    catch (e) { warn('systemPrompt.section（已结束身份）失败：%s', String(e)) }
+  }
   const decorate = (agent: any) => {
     if (!agent || disposed || decorated.has(agent)) return
     const u = unitOf(agent.id)
     const role = u?.core.roleOf(agent.id)
-    if (!u || !role) return
+    if (!u || !role) { retireRole(agent, u); return }
     const disposers: Array<() => void> = []
     decorated.set(agent, disposers)
     try { for (const spec of u.core.toolsFor(agent.id)) disposers.push(agent.ctx.tools.register(toolDef(u, spec, agent.id))) }
@@ -278,7 +347,7 @@ export function apply(ctx: any, config: Config = {}): void {
         // 有上次成功的就用上次的并写明可能过期；从没成功过就给最小守则，让它先别动任务、告诉用户
         try {
           const row = u.store.getSession(agent.id)
-          lastGood = [rolePrompt(role, agent.id, u.mem.docs.abs(u.core.handbookFile(agent.id, row?.handbook)), u.core.masterId, u.project ? { root: u.project.root, worktree: u.store.getMeta(`worktree:${agent.id}`), paused: role === 'master' ? pausedView(u) : undefined } : undefined), u.mem.residentSummary(), u.core.aliasTable()].filter(Boolean).join('\n\n') // G14 审稿 SHOULD 7 ⑩：叫法对照表
+          lastGood = rolePrompt(role, agent.id, u.mem.docs.abs(u.core.handbookFile(agent.id, row?.handbook)), u.core.masterId, u.project ? { root: u.project.root, worktree: u.store.getMeta(`worktree:${agent.id}`) } : undefined) // G24：暂停 / 常驻记忆 / 叫法表拆成下面三段
           lastErr = ''
           return lastGood
         } catch (e) {
@@ -288,6 +357,13 @@ export function apply(ctx: any, config: Config = {}): void {
           return `# 你是${role === 'master' ? '总管' : '成员'}（会话 ${agent.id}）\n\ndsh-master 插件这一轮读不到自己的状态（${why}）。这一轮不要派活、不要改任务状态；先告诉用户插件出错了，建议重启 DSH。`
         }
       } }))
+      // G24：会变的部分各挂一段。DSH 0.3.0 把会话开头的系统提示冻结，某段一变就把那一整段补发一次；
+      // 和守则正文（约 4–7 千字）放在一起时，暂停 / 记忆 / 改叫法每变一次都要重发整段守则 ⇒ 拆开只补发变的那一小段。
+      // 文字为空 = 这一段现在没有内容（0.3 对原来有内容、现在为空的段补发「不再适用」）。读库出错给空，不拖垮整轮（守则正文那段会报错）。
+      const extra = (name: string, order: number, f: () => string | undefined) => disposers.push(agent.ctx.systemPrompt.section({ name, order, interpolate: false, text: () => { try { return f() ?? '' } catch { return '' } } }))
+      if (role === 'master' && u.project) extra('dsh-master-paused', 9001, () => { const p = pausedView(u); return p ? pausedSection(p) : '' })
+      extra('dsh-master-memory', 9002, () => u.mem.residentSummary())
+      extra('dsh-master-aliases', 9003, () => u.core.aliasTable()) // G14 审稿 SHOULD 7 ⑩：叫法对照表
     } catch (e) { warn('systemPrompt.section 失败：%s', String(e)) }
     if (role === 'exec') {
       // 保持 0.2.1 的行为：挂不上只记一笔（G15 第二轮审稿建议改成「摘掉重来」，全套 e2e 显示宿主上这一步会抛错，
@@ -427,22 +503,18 @@ export function apply(ctx: any, config: Config = {}): void {
     if (role === 'master' && callerId) { try { unitOf(callerId)?.core.noteToolCall(callerId, exec?.name) } catch { /* 统计失败不影响工具 */ } } // G14 ⑧
     const cwd = exec?.agent ? cwdOf(exec.agent) : undefined
     const call = { name: exec?.name, args: exec?.arguments, role, cwd }
-    /** G16：命令实际的工作目录（工具参数 workdir 优先）；写目标按它解析。 */
-    const runCwd = effectiveCwd(call, env)
-    const cmdWrites = (cmd: unknown): string[] => typeof cmd !== 'string' ? [] : exec?.name === 'bash' ? bashWriteTargets(cmd, runCwd, env) : exec?.name === 'pwsh' ? pwshWriteTargets(cmd, runCwd, env, path) : []
     // G6-4：项目成员（工作目录是项目根，不是临时 worktree）不许动 git 暂存区 / 提交 / 分支
     const noGit = !!(u?.project && role === 'exec' && callerId && !u.store.getMeta(`worktree:${callerId}`))
-    const reason = guardDecision(call, { protectedPaths: protectedPaths(), allowPaths: allowPaths(), env, noGit, secretPaths, credentialPaths })
+    // writes = 这次要写哪些文件（命令的工作目录以工具参数 workdir 优先，G16；补丁里每个文件都算，G33-1）
+    const { reason, writes, crashed } = checkCall(call, { protectedPaths: protectedPaths(), allowPaths: allowPaths(), env, noGit, secretPaths, credentialPaths, allowProgramTools: config.allowProgramTools === true, ownTools }, env)
     if (reason) {
-      ;(u ?? legacy).store.addEvent({ at: bjtIso(systemClock()), session: callerId ?? null, type: 'guard/deny', data: { tool: exec?.name, reason } })
+      ;(u ?? legacy).store.addEvent({ at: bjtIso(systemClock()), session: callerId ?? null, type: crashed ? 'guard/error' : 'guard/deny', data: { tool: exec?.name, reason, ...(crashed ? { error: crashed } : {}) } })
+      if (crashed) warn('守卫出错（%s）：%s', String(exec?.name), crashed)
       for (const t of u && callerId && reason.includes('不提交') ? activeTasksOf(u, callerId) : []) u!.store.addEvent({ at: bjtIso(systemClock()), task: t, session: callerId!, type: 'guard/git-deny', data: { command: String(exec?.arguments?.command ?? '').slice(0, 200) } })
       return { kind: 'deny', reason }
     }
-    // G6-4 软认领：成员写别人认领的文件（write / edit，bash 里能看出来的写目标）⇒ 拦下
+    // G6-4 软认领：成员写别人认领的文件（write / edit / apply_patch，命令里能看出来的写目标）⇒ 拦下
     if (u?.project && role === 'exec' && callerId) {
-      const ft = fileToolTarget(call, env.HOME)
-      const cmd = exec?.arguments?.command
-      const writes = ft ? [ft] : cmdWrites(cmd)
       for (const target of writes) {
         const hit = u.core.claimHitFor(callerId, target)
         if (!hit) continue
@@ -453,10 +525,7 @@ export function apply(ctx: any, config: Config = {}): void {
       }
     }
     if (u && role && callerId && config.autoRecall?.byFile !== false) {
-      const target = fileToolTarget(call, env.HOME)
-      const cmd = exec?.arguments?.command
-      const targets = target ? [target] : cmdWrites(cmd)
-      const push = targets.length ? u.filePush.decide(callerId, targets) : undefined
+      const push = writes.length ? u.filePush.decide(callerId, writes) : undefined
       if (push) {
         u.store.addEvent({ at: bjtIso(systemClock()), session: callerId, type: 'recall/push-file', data: { targets: push.files, slugs: push.priors.map(p => p.slug) } })
         return { kind: 'deny', reason: `${PUSH_FILE}\n你要改的 ${push.files.join('、')} 以前碰过。先看下面的前情（过去的决策 / 坑），确认不会重蹈覆辙后，原样再调用一次即可执行（同一批前情对同一个文件不会再拦第二次）：\n${u.mem.formatPriors(push.priors)}\n写 devlog 时把相关条目放进 related。` }
@@ -469,7 +538,7 @@ export function apply(ctx: any, config: Config = {}): void {
   ctx.on('tools/post-execute', async (exec: any, result: any, next: () => Promise<any>) => {
     const decision = await next()
     try {
-      if (!result?.isError || !['write', 'edit'].includes(exec?.name)) return decision
+      if (!result?.isError || !['write', 'edit', 'apply_patch'].includes(exec?.name)) return decision
       const callerId: string | undefined = exec?.agent?.id
       const u = unitOf(callerId)
       if (!u?.project || !callerId) return decision
@@ -477,7 +546,7 @@ export function apply(ctx: any, config: Config = {}): void {
       const text = (Array.isArray(content) ? content : []).map((c: any) => typeof c?.text === 'string' ? c.text : '').join('\n') + ' ' + String(result?.error?.message ?? '')
       const kind = fsConflict(text)
       if (!kind) return decision
-      const file = fileToolTarget({ name: exec.name, args: exec.arguments, cwd: cwdOf(exec.agent) }, env.HOME)
+      const file = fileToolTargets({ name: exec.name, args: exec.arguments, cwd: cwdOf(exec.agent) }, env.HOME)[0]
       const at = bjtIso(systemClock())
       for (const t of activeTasksOf(u, callerId)) u.store.addEvent({ at, task: t, session: callerId, type: 'fs/conflict', data: { kind, tool: exec.name, file: file ? relPath(u.project.root, file) : null } })
       return { ...decision, kind: decision?.kind ?? 'accept', content: [...(Array.isArray(content) ? content : []), { type: 'text', text: CONFLICT_HINT[kind] }] }
@@ -536,7 +605,8 @@ ${list}
       }
       // G4c：@任务 / @执行会话 / 插件转来的消息 → 归属 + 附上库里的状态
       try {
-        const res = u.attrib.processStep(agent.id, Number(payload?.turn), msgs)
+        u.core.noteStep(agent.id, Number(payload?.step), msgs)
+        const res = u.attrib.processStep(agent.id, Number(payload?.turn), msgs, Number(payload?.step) || 1)
         if (res.changed) { msgs = res.messages; decision = { ...decision, messages: msgs } }
       } catch (e) { warn('pre-step mentions: %s', String(e)) }
       if (config.autoRecall?.byTopic === false) return decision
@@ -557,11 +627,15 @@ ${list}
   const timer = setInterval(() => {
     for (const u of liveUnits()) void u.delivery.pump().catch(e => warn('pump %s: %s', u.key, String(e)))
     try { heavy.tick() } catch (e) { warn('heavy: %s', String(e)) }
+    // G28：看板上选好的答案到点发出（停着时先留着；还在补回留底时也等一下）
+    for (const u of liveUnits()) if (!stoppedInfo(u.store) && !releasing.has(u.key)) void u.panel.answers.tick().catch(e => warn('answers %s: %s', u.key, String(e)))
     // G14 ⑤：到点提醒（暂停中不发，恢复后补投并写明晚了多久）
-    for (const u of liveUnits()) { try { if (!pausedInfo(u.store)) u.core.fireReminders() } catch (e) { warn('reminders %s: %s', u.key, String(e)) } }
+    for (const u of liveUnits()) { try { if (!isQuiet(u.store)) u.core.fireReminders() } catch (e) { warn('reminders %s: %s', u.key, String(e)) } }
+    // G30：整理记忆（开着、满一天、有新东西才跑；平时只读一行开关）
+    if (startup.ready) for (const u of liveUnits()) { try { void u.dream.tick() } catch (e) { warn('dream %s: %s', u.key, String(e)) } }
   }, config.pumpIntervalMs ?? 2000)
   ctx.effect(() => () => clearInterval(timer))
-  const patrolTimer = setInterval(() => { for (const u of liveUnits()) { try { if (pausedInfo(u.store)) u.patrol.backup(); else u.patrol.tick() } catch (e) { warn('patrol %s: %s', u.key, String(e)) } } }, pc.intervalMs ?? 600_000) // G8：暂停中只备份，不给总管发巡检消息
+  const patrolTimer = setInterval(() => { for (const u of liveUnits()) { try { if (isQuiet(u.store)) u.patrol.backup(); else u.patrol.tick() } catch (e) { warn('patrol %s: %s', u.key, String(e)) } } }, pc.intervalMs ?? 600_000) // G8：暂停中只备份，不给总管发巡检消息
   ctx.effect(() => () => clearInterval(patrolTimer))
   // 启动后先做当天的备份（只备份、不巡检）：新装的实例、频繁重启的实例也不会一直没有备份
   const firstBackup = setTimeout(() => { for (const u of liveUnits()) { try { u.patrol.backup() } catch (e) { warn('backup %s: %s', u.key, String(e)) } } }, pc.firstBackupMs ?? 60_000)
@@ -601,11 +675,11 @@ ${list}
     decorateLive()
     heavy.recover()
     let n = 0
-    for (const u of liveUnits()) { n += u.core.recover(); u.core.renderBoard(); await ensureSchedule(u).catch(e => warn('schedule %s: %s', u.key, String(e))) }
+    for (const u of liveUnits()) { n += u.core.recover(); u.core.renderBoard(); await finishContinue(u).catch(e => warn('接着送停着时的消息 %s：%s', u.key, String(e))); await recoverAnswers(u).catch(e => warn('补发答案 %s：%s', u.key, String(e))); await ensureSchedule(u).catch(e => warn('schedule %s: %s', u.key, String(e))) }
     if (legacyArchived) await archiveLegacy().catch(e => warn('旧单元存档：%s', String(e)))
     startup.ready = true
     log('ready: stateDir=%s units=%s recovered=%d legacy=%s', stateDir, unitList().map(u => u.key).join(','), n, legacyMode)
-  }).catch(e => warn('ensureMaster 失败：%s', String(e?.stack ?? e)))
+  }).catch(e => { releasing.clear(); warn('ensureMaster 失败：%s', String(e?.stack ?? e)) }) // 启动没走完也别把投递一直按着
 
   /** G6-5：旧单元存档后删掉旧总管的定时保底（每次启动都看一遍，删过就没了）；记一条事件，只记一次。 */
   async function archiveLegacy(): Promise<void> {
@@ -641,6 +715,7 @@ ${list}
     if (had) return { paused: true, already: true, at: had.at }
     const at = bjtIso(systemClock())
     setPaused(u.store, { at, by, ...(reason ? { reason } : {}) })
+    u.dream.abort('项目暂停了')
     const { removed } = await removeSchedule(u)
     u.store.addEvent({ at, session: u.core.masterId, type: 'project/paused', data: { by, reason: reason ?? null, scheduleRemoved: removed } })
     try { u.core.renderBoard() } catch { /* 看板文件写不了不影响暂停 */ }
@@ -660,17 +735,148 @@ ${list}
     log('恢复项目 %s（%s）', u.key, by)
     return { resumed: true, at }
   }
+  // ---- G27：全部停下 / 继续 ----
+  const stopWork = new Map<string, Promise<unknown>>() // 每个项目正在做的「停」（中断 + 删定时保底）；继续要等它做完
+  const stopping = new Set<string>() // 正在等会话停下来的项目（看板写「正在停下…」）；删定时保底不算，别把没停下来的遮住
+  const liveOf = (u: Unit): any[] => (ctx.agents.list() as any[]).filter(a => rosterOwner(a, id => !!u.store.getSession(id), id => ctx.agents.get(id)))
+  const titleOf = (u: Unit, id: string): string => id === u.core.masterId ? '总管' : u.store.getSession(id)?.title ?? '子代理'
+  /** 这个项目的会话里还在跑的后台命令条数（宿主的后台任务服务；拿不到就当 0）。停下不杀它们：不花模型额度，杀到一半反而留下半截文件。 */
+  const backgroundJobs = (u: Unit): number => {
+    try {
+      const jobs = ctx.get?.('jobs'); const asking = new Set(waiting.list().map(w => w.callId).filter((x): x is string => !!x))
+      return liveOf(u).reduce((n, a) => n + foreground.background(String(a.id), (jobs?.list?.(a.id) ?? []).filter((j: any) => j.status === 'running' && !/subagent/i.test(String(j.kind))).length, asking), 0)
+    } catch { return 0 }
+  }
+  const heavyOf = (u: Unit, state: 'running' | 'queued') => heavy.jobs().filter(j => j.state === state && u.store.getSession(j.session)).length
+  const inboxOf = (a: any): any[] => inboxRows(a ?? {}).filter(wakes).map(r => r.message)
+  /** 还没投的，去掉留底里已经有的（刚投给宿主、没来得及记账就关了）：同一条只算一次。 */
+  const pendingOf = (u: Unit) => u.store.deliveriesByState('pending').filter(d => !u.store.held(d.to_id).some(r => r.id === messageIdOf(d.key)))
+  /** G28：用户选好了、还没发出的答案（停着时先留着）。 */
+  const chosenOf = (u: Unit) => u.store.openAsks().filter(a => a.pending !== null)
+  /** 点「全部停下」之前给用户看的。 */
+  function stopPreview(u: Unit) {
+    const running = liveOf(u).filter(a => a.status === 'running')
+    return { running: running.map(a => ({ id: String(a.id), title: titleOf(u, String(a.id)) })), sessions: u.store.listSessions().filter(s => s.status === 'active').length,
+      background: backgroundJobs(u) + heavyOf(u, 'running'), queued: u.store.deliveriesByState('pending').length, answers: chosenOf(u).length,
+      // G28（补 G27）：开了不止一个项目时写明只停这一个
+      project: u.project?.id ?? null, others: liveUnits().filter(x => x.project && x !== u && !stoppedInfo(x.store)).map(x => x.project!.id) }
+  }
+  /** 看板横幅：从几点起、排着几条、还有谁没停下来（现看宿主状态，不信当时的结果）。 */
+  function stoppedView(u: Unit) {
+    const s = stoppedInfo(u.store); if (!s) return undefined
+    const live = liveOf(u)
+    const why = new Map((s.failed ?? []).map(f => [f.id, f.why]))
+    return { at: s.at ? bjtStamp(Date.parse(s.at)) : '', queued: pendingOf(u).length + u.store.heldCount(), background: backgroundJobs(u) + heavyOf(u, 'running'),
+      stuck: stopping.has(u.key) ? [] : live.filter(a => a.status === 'running').map(a => ({ id: String(a.id), title: titleOf(u, String(a.id)), why: why.get(String(a.id)) ?? '这一轮还没结束' })), stopping: stopping.has(u.key) }
+  }
+  /** 点「继续」之前给用户看的：会接着做什么。成员没载入的话先载入（只读记录，停着时不会调模型）。 */
+  async function continuePreview(u: Unit) {
+    const s = stoppedInfo(u.store); if (!s) return { stopped: false }
+    const waiting: Array<{ id: string; title: string; n: number; first: string }> = []
+    for (const row of u.store.listSessions().filter(x => x.status === 'active')) {
+      const a = await ports.agentOf(row.id).catch(() => undefined); if (a) restore(a, u.store.held(row.id)); const box = inboxOf(a)
+      const due = pendingOf(u).filter(d => d.to_id === row.id)
+      if (box.length + due.length) waiting.push({ id: row.id, title: titleOf(u, row.id), n: box.length + due.length, first: (box.length ? textOf(box[0]) : due[0]!.summary).replace(/^\[dsh-master 消息[^\n]*\n/, '').replace(/\s+/g, ' ').slice(0, 60) })
+    }
+    return { stopped: true, interrupted: s.interrupted.filter(id => u.store.getSession(id)?.status === 'active').map(id => ({ id, title: titleOf(u, id) })), waiting,
+      answers: chosenOf(u).map(a => ({ code: a.code, answer: a.pending!.slice(0, 40) })),
+      reminders: u.store.reminders('pending').filter(r => r.at_ms <= systemClock()).length, heavy: heavyOf(u, 'queued'), paused: !!pausedInfo(u.store) }
+  }
+  async function stopUnit(u: Unit): Promise<Record<string, unknown>> {
+    if (!u.project) throw new PanelError('bad_state', '旧单元没有「全部停下」')
+    const had = stoppedInfo(u.store)
+    if (had) { await stopWork.get(u.key); return { stopped: true, already: true, at: had.at } }
+    const at = bjtIso(systemClock())
+    // 先落库再动手：从这一刻起两道闸就拦着，后面哪一步出错都不会再调模型
+    setStopped(u.store, { at, interrupted: [] })
+    u.dream.abort('项目全部停下了') // G30：它不在任何会话里，那两道闸管不着
+    const running = liveOf(u).filter(a => a.status === 'running')
+    const interrupted = running.map(a => String(a.id)).filter(id => u.store.getSession(id)?.status === 'active')
+    setStopped(u.store, { at, interrupted })
+    for (const a of liveOf(u)) if (u.store.getSession(a.id)) u.store.hold(a.id, inboxRows(a)) // 停之前就排着的也留底
+    stopping.add(u.key)
+    const cancelled = cancelAll(running, config.stopWaitMs ?? 8000).finally(() => stopping.delete(u.key))
+    const work = Promise.all([cancelled, removeSchedule(u).catch(e => { warn('停下时删定时保底 %s：%s', u.key, String(e)) })]).finally(() => { if (stopWork.get(u.key) === work) stopWork.delete(u.key) })
+    stopWork.set(u.key, work)
+    const results = await cancelled
+    for (const a of running) if (results.find(r => r.id === String(a.id))?.stopped && u.store.getSession(a.id)) { try { gate.reclaim(a) } catch (e) { warn('停下时放回取走的消息 %s：%s', a.id, String(e)) } }
+    const failed = results.filter(r => !r.stopped).map(r => ({ id: r.id, why: r.why ?? '' }))
+    if (failed.length && stoppedInfo(u.store)) setStopped(u.store, { at, interrupted, failed })
+    u.store.addEvent({ at, session: u.core.masterId, type: 'project/stopped', data: { by: 'user', interrupted, subagents: running.length - interrupted.length, failed } })
+    try { u.core.renderBoard() } catch { /* 看板文件写不了不影响停下 */ }
+    log('全部停下 %s：中断 %d 个，没停下来 %d 个', u.key, running.length, failed.length)
+    return { stopped: true, at, interrupted, failed }
+  }
+  /** 把停着时留底的消息补回会话的收件箱；alone = 没有别的消息会叫醒它，这里就叫醒。送出去以后删留底。 */
+  async function releaseHeld(u: Unit, id: string, alone: boolean): Promise<boolean> {
+    const a = await ports.agentOf(id); if (!a) return false
+    if (u.store.held(id).length) { // 会话记录里已经处理过的不再送
+      const done = await ports.messageIds(id)
+      restore(a, u.store.held(id).filter(r => !done.has(r.id)))
+    }
+    const woke = alone && wake(a) > 0
+    await ctx.sessionPersistence?.flush?.()
+    // 刚投给宿主、没来得及记账就关了的：已经补回去了 ⇒ 投递表直接记成送到。不能留给投递去查重：刚叫醒时消息已经离开收件箱、还没进记录，两边都查不到，会再送一遍
+    settleHeld(u.store, id, bjtIso(systemClock()))
+    u.store.unhold(id)
+    return woke
+  }
+  /** G28：发出去了、对方还没处理 DSH 就关了的答案（宿主关闭会清空收件箱）⇒ 开机补发。停着的话等「继续」（留底里有）。 */
+  const recheck = new Set<ReturnType<typeof setTimeout>>(); ctx.effect(() => () => { for (const t of recheck) clearTimeout(t) })
+  async function recoverAnswers(u: Unit, only?: ReadonlySet<number>, delay = 30_000): Promise<void> {
+    if (stoppedInfo(u.store)) return
+    const cache = new Map<string, Promise<{ ids: Set<string>; rpc: Set<string> }>>()
+    const seen = (id: string) => { let p = cache.get(id); if (!p) { p = ports.received(id); cache.set(id, p) } return p }
+    const { resent, errors } = await u.panel.answers.recover(seen, only)
+    if (resent) log('补发 %d 条没送到的答案（%s）', resent, u.key)
+    if (!errors.length) return
+    // G29：有会话一时打不开 ⇒ 别的照补，这几条过会儿再核（30 秒起，越等越久，最多 5 分钟）
+    warn('%d 条答案的会话打不开，%d 秒后再核（%s）：%s', errors.length, delay / 1000, u.key, String(errors[0]))
+    const t = setTimeout(() => { recheck.delete(t); if (liveUnits().includes(u)) void recoverAnswers(u, new Set(u.panel.answers.unchecked), Math.min(delay * 2, 300_000)).catch(e => warn('再核答案 %s：%s', u.key, String(e))) }, delay)
+    recheck.add(t)
+  }
+  /** 上次「继续」到一半 DSH 就没了：停下的标记已清、留底还在 ⇒ 开机时接着送完。会话记录里已经有的不再送。 */
+  async function finishContinue(u: Unit): Promise<void> {
+    if (stoppedInfo(u.store)) return
+    try { for (const id of u.store.heldSessions()) await releaseHeld(u, id, true) } finally { releasing.delete(u.key) }
+  }
+  async function continueUnit(u: Unit): Promise<Record<string, unknown>> {
+    if (!u.project) throw new PanelError('bad_state', '旧单元没有「继续」')
+    await stopWork.get(u.key)
+    const s = stoppedInfo(u.store)
+    if (!s) return { continued: false, notStopped: true }
+    releasing.add(u.key)
+    setStopped(u.store, undefined)
+    const at = bjtIso(systemClock())
+    u.store.addEvent({ at, session: u.core.masterId, type: 'project/continued', data: { by: 'user', stoppedAt: s.at, interrupted: s.interrupted } })
+    ensureSchedule(u).catch(e => warn('schedule %s: %s', u.key, String(e)))
+    const told: string[] = []; const woke: string[] = []
+    try {
+      // 关掉的成员一般不动；停着时用户跟它说过话的，照样处理
+      for (const row of u.store.listSessions().filter(x => x.status === 'active' || u.store.heldCount(x.id))) {
+        const tell = row.status === 'active' && s.interrupted.includes(row.id)
+        try { if (await releaseHeld(u, row.id, !tell)) woke.push(row.id) } catch (e) { warn('继续时补回消息 %s：%s', row.id, String(e)) }
+        if (tell) { try { u.core.systemNotify({ key: `continue:${at}:${row.id}`, to: row.id, mode: 'followup', label: '继续', text: CONTINUE_TEXT }); told.push(row.id) } catch (e) { warn('继续通知 %s：%s', row.id, String(e)) } }
+      }
+    } finally { releasing.delete(u.key) }
+    void u.delivery.pump().catch(e => warn('pump %s: %s', u.key, String(e)))
+    try { heavy.tick() } catch (e) { warn('heavy: %s', String(e)) }
+    u.core.recover() // 停着时被挡掉的空闲检查重新排上
+    try { u.core.renderBoard() } catch { /* 同上 */ }
+    log('继续 %s：接着做 %d 个，另叫醒 %d 个', u.key, told.length, woke.length)
+    return { continued: true, at, told, woke }
+  }
   async function ensureSchedule(u: Unit): Promise<void> {
     const every = config.scheduleEverySeconds ?? 21600
     if (!every) return
-    if (pausedInfo(u.store)) return // G8：暂停中不建（恢复时再建）
+    if (isQuiet(u.store)) return // G8 / G27：暂停中、停着时不建（恢复 / 继续时再建）
     const sched = await scheduleService()
     if (disposed) return
     if (!sched) { u.store.addEvent({ at: bjtIso(systemClock()), session: u.core.masterId, type: 'schedule/unavailable', data: { every } }); return }
     const want = `dsh-master 定时巡检保底（每 ${every} 秒）`
     // G11-5：经 schedule-compat 走，DSH 0.2.1 / 0.2.2 两种定时服务接口都能用
     if ((await schedEntries(sched)).some(c => c.sessionId === u.core.masterId && c.title === want && c.active)) return
-    if (disposed) return // 旧实例停用时还卡在上面的 await 里：别跟新实例各建一条
+    if (disposed || isQuiet(u.store)) return // 旧实例停用时还卡在上面的 await 里：别跟新实例各建一条；等的时候又停下了也不建
     const id = await schedCreateEvery(sched, u.core.masterId, { title: want, everySeconds: every,
       prompt: '【这是 dsh-master 的定时巡检保底消息，不是用户说的】请调用 master_patrol 看一眼有没有停滞、投递失败、待用户定、带外改动；没有就直接结束本轮，不要回复用户。' })
     u.store.setMeta('schedule_id', String(id ?? ''))
@@ -702,7 +908,7 @@ ${list}
     fetch: async (req: Request) => { try { return reply(200, await fn(new URL(req.url).searchParams)) } catch (e) { return failed(e) } } }))
   /** G11-2：这个单元总管的下一次定时保底（宿主定时服务的 scheduledAt；暂停中 / 拿不到 ⇒ null）。 */
   const nextScheduleOf = async (u: Unit): Promise<string | null> => {
-    if (pausedInfo(u.store)) return null
+    if (isQuiet(u.store)) return null
     const sched = scheduleRef ?? (() => { try { return ctx.get?.('schedule') } catch { return undefined } })()
     if (!sched) return null
     try {
@@ -730,8 +936,25 @@ ${list}
       master: u.core.masterId, ...(u.project ? { project: { id: u.project.id, root: u.project.root, master: u.project.master } } : {}),
       unenrolled: u.project ? u.panel.unenrolled() : [], gateIndex: u.panel.gateIndex(), askIndex: u.panel.askIndex(), notOpened, projects: notOpened ? projectList() : [],
       ...(u.project && pausedInfo(u.store) ? { paused: pausedView(u) } : {}),
+      ...(u.project && stoppedInfo(u.store) ? { stopped: stoppedView(u) } : {}), // G27
       ...(u === legacy && legacyArchived ? { archived: { at: (x => x ? bjtStamp(Date.parse(x)) : null)(legacy.store.getMeta('archived_at')) } } : {}) }
   })
+  // G29：所有项目里等用户处理的（通知、左侧件数用）。几个网页都在查，2 秒内的用同一份
+  let attentionCache: { at: number; v: Promise<unknown> } | undefined
+  const attention = async () => {
+    if (!startup.ready) return { ready: false, items: [], failed: [] }
+    const items: unknown[] = []; const failed: string[] = []
+    for (const u of liveUnits()) {
+      const project = u.project?.id ?? '旧总管'
+      try {
+        const base = { project, master: u.core.masterId }
+        const waits = (await waitingView(u)).map(w => ({ ...base, key: `${project}|wait:${w.session}:${w.since}:${w.label.slice(0, 40)}`, kind: 'wait', text: `⏳ ${w.title} 等你${w.kind === 'approval' ? '批准' : '回答'}：${w.label}`, session: w.session }))
+        items.push(...u.panel.attention().map(x => ({ ...base, ...x, key: `${project}|${x.key}` })), ...waits)
+      } catch (e) { failed.push(project); warn('attention %s: %s', project, String(e)) }
+    }
+    return { ready: true, items, failed }
+  }
+  getRoute('/api/dsh-master/attention', () => { if (!attentionCache || Date.now() - attentionCache.at > 2000) attentionCache = { at: Date.now(), v: attention() }; return attentionCache.v })
   getRoute('/api/dsh-master/thread', async q => (await unitFor(q)).panel.thread(q.get('task') || null))
   getRoute('/api/dsh-master/sessions', async q => (await unitFor(q)).panel.sessionsView())
   // G20：看板「会话」页模型下拉（宿主目录里现在能用的 + 哪些在授权清单里 + 宿主支不支持单独换）
@@ -739,7 +962,12 @@ ${list}
   getRoute('/api/dsh-master/usage', async q => (await unitFor(q)).panel.usageView())
   getRoute('/api/dsh-master/projects', () => ({ projects: projectList(), legacyMaster: legacyMode === 'off' ? null : legacy.core.masterId }))
   // 会话标题栏按钮 / 左侧入口用：这个会话是谁、归哪个总管
-  getRoute('/api/dsh-master/whoami', async q => { const sid = q.get('session') ?? ''; const u = await unitForSession(sid); return { role: u.core.roleOf(sid) ?? null, master: u.core.masterId, project: u.project?.id ?? null } })
+  getRoute('/api/dsh-master/whoami', async q => { const sid = q.get('session') ?? ''; const u = await unitForSession(sid); return { role: u.core.roleOf(sid) ?? null, master: u.core.masterId, project: u.project?.id ?? null, stopped: !!(u.project && stoppedInfo(u.store)) } })
+  getRoute('/api/dsh-master/dream', async q => { const u = await unitFor(q); const v = u.dream.view(); const p = v.last?.model ? u.core.priceByKey(v.last.model) : undefined
+    return { ...v, currency: ports.currency(), last: v.last && p && v.last.usage ? { ...v.last, cost: costOf(v.last.usage, p) } : v.last } })
+  // G27：两个确认框里要列的东西
+  getRoute('/api/dsh-master/stop-preview', async q => stopPreview(await unitFor(q)))
+  getRoute('/api/dsh-master/continue-preview', async q => continuePreview(await unitFor(q)))
   // 用户消息里的 G / Q 标签用：只给编号表（闸门标题 / 状态 / 产物、Q 问题），不给正文
   getRoute('/api/dsh-master/refs', async q => { const u = await unitFor(q); return { master: u.core.masterId, project: u.project?.id ?? null, gateIndex: u.panel.gateIndex(), askIndex: u.panel.askIndex() } })
   // @ 菜单候选（按会话：总管列全部未结 + 近 7 天，执行会话只列派给它的，不在花名册的不列）与每轮末尾小标签 —— 按会话所属的单元
@@ -757,6 +985,8 @@ ${list}
       if (u === legacy && legacyMode === 'off') return reply(409, { error: '没有启用旧单元：先用「dsh-master 总管」预设新建会话开张一个项目', code: 'legacy-off' })
       if (a.action === 'pause') return reply(200, { ok: true, ...await pauseUnit(u, 'user', a.reason) })
       if (a.action === 'resume') return reply(200, { ok: true, ...await resumeUnit(u, 'user') })
+      if (a.action === 'stop-all') return reply(200, { ok: true, ...await stopUnit(u) })
+      if (a.action === 'continue-all') return reply(200, { ok: true, ...await continueUnit(u) })
       return reply(200, await u.panel.act(a))
     } catch (e) { return failed(e) }
   } }))
@@ -785,7 +1015,7 @@ async function hostHistory(ctx: any, sid: string): Promise<unknown[]> {
 function registerLockedDebug(ctx: any): void {
   const json = (res: ServerResponse, code: number, v: unknown) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(v)) }
   const body = (req: IncomingMessage) => new Promise<any>((ok, bad) => { let s = ''; req.on('data', c => { s += c; if (s.length > 131072) bad(new Error('too big')) }); req.on('end', () => { try { ok(s ? JSON.parse(s) : {}) } catch (e) { bad(e) } }) })
-  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/dsh-master-debug', handler: async (req: IncomingMessage, res: ServerResponse) => {
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/dsh-master-debug', auth: 'anonymous', handler: async (req: IncomingMessage, res: ServerResponse) => {
     try {
       const host = (req.headers.host ?? '').replace(/:\d+$/, '')
       if (host !== '127.0.0.1' && host !== 'localhost') return json(res, 403, { error: 'loopback only' })
@@ -808,7 +1038,7 @@ function registerDebug(ctx: any, d: { units: Map<string, Unit>; legacy: Unit; un
   const body = (req: IncomingMessage) => new Promise<any>((ok, bad) => {
     let s = ''; req.on('data', c => { s += c; if (s.length > 131072) bad(new Error('too big')) }); req.on('end', () => { try { ok(s ? JSON.parse(s) : {}) } catch (e) { bad(e) } })
   })
-  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/dsh-master-debug', handler: async (req: IncomingMessage, res: ServerResponse) => {
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/dsh-master-debug', auth: 'anonymous', handler: async (req: IncomingMessage, res: ServerResponse) => {
     try {
       const host = (req.headers.host ?? '').replace(/:\d+$/, '')
       if (host !== '127.0.0.1' && host !== 'localhost') return json(res, 403, { error: 'loopback only' })

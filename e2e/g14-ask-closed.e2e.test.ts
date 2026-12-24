@@ -22,7 +22,7 @@ it('G14 ③a：结案任务上的等你定答了 ⇒ 交给总管并叫醒，不
   const base = path.join(E2E_WORK, `g14ask-${Date.now()}`)
   const alpha = gitRepo(path.join(base, 'alpha'))
   const sb = await createSandbox({ name: 'g14-ask-closed', root: E2E_SANDBOX, plugins: [path.join(ROOT, 'packages/dsh-master')],
-    pluginConfig: { idleGraceMs: 2000, fakeFreeGb: 32, scheduleEverySeconds: 0, patrol: { intervalMs: 3_600_000 } } })
+    pluginConfig: { askUndoMs: 0, idleGraceMs: 2000, fakeFreeGb: 32, scheduleEverySeconds: 0, patrol: { intervalMs: 3_600_000 } } })
   cleanups.push(() => sb.dispose())
   await sb.start()
   const quiet = () => sb.waitFor('假模型安静', async () => { const n = sb.mock.requests().length; await sleep(2500); return sb.mock.requests().length === n })

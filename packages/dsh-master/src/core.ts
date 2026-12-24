@@ -6,15 +6,15 @@ import fs from 'node:fs'
 import { SHELL_TOOL, MEM_SELF_READ } from './platform.ts'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import type { Store, Role, TaskRow } from './store.ts'
-import { Delivery, DeliveryError } from './delivery.ts'
+import type { Store, Role, TaskRow, AskRow } from './store.ts'
+import { Delivery, DeliveryError, SOURCE_KIND } from './delivery.ts'
 import { bjtIso, bjtStamp, type Clock } from './time.ts'
 import { MemoryLayer, MemoryInputError, memoryTools } from 'dsh-master-devlog'
 import { execFileSync } from 'node:child_process'
 import { normClaims, conflictsWith, claimHit, rel, type Claim } from './claims.ts'
 import { HOST_MODEL_SELECTION_PATH, NO_ALLOWED_MODELS } from './model-hints.ts'
 import { perCallEstimate, summarizeUsage, mergeUsage, TYPICAL_CALL, type Price, type Usage, type UsageSummary } from './cost.ts'
-import { pausedInfo } from './pause.ts'
+import { isQuiet } from './stop.ts'
 
 /**
  * G7 ①：闸门字段归一成编号。成员常把标题一起写进 gate（「G1 — 写清单」），状态没错，但数据里同一个闸门成了两种写法。
@@ -126,6 +126,8 @@ export interface CoreOptions {
   timer?: (fn: () => void, ms: number) => () => void
   /** 记忆层（devlog / 决策 / 记忆 / 受管文件）。不给就没有记忆、任务书、手册工具（G2 单测用）。 */
   mem?: MemoryLayer
+  /** G30：整理记忆（做梦）用掉的，按模型 */
+  dreamUsage?: () => Map<string, Usage>
   /** 巡检（master_patrol 工具用）。 */
   patrol?: () => Promise<{ findings: Array<{ key: string; text: string }> }>
   heavy?: HeavyRunner
@@ -311,9 +313,12 @@ export class Core {
       { name: 'master_link', description: '确认两个任务相关（巡检报的「跨任务关联候选」你看过、认为确实是同一个主题时用）：两边时间线各留一条「关联 @另一个」。不确定就别连。',
         parameters: schema({ task: S('任务 ID'), with: S('另一个任务 ID'), why: S('为什么相关，一句话（会显示在两边时间线上）') }, ['task', 'with', 'why']),
         run: async (a, caller) => this.link(obj(a), caller) },
-      { name: 'master_ask_user', description: '记下一件要用户拍板的事（一次一个具体问题），出现在看板「等你定」里。',
-        parameters: schema({ task: S('相关任务 ID'), question: S('具体问题'), options: { type: 'array', items: { type: 'string' }, description: '可选项（可选）' } }, ['task', 'question']),
+      { name: 'master_ask_user', description: '记下一件要用户拍板的事（一次一个具体问题），出现在看板「等你定」里。用户点选项，或者自己写一句。同一件事要重新问（问法、选项改了）就用 replaces 写上旧的编号，旧的自动作废，别让两张卡片同时挂着。',
+        parameters: schema({ task: S('相关任务编号。还没建任务也要填：用准备派这件活的编号，轻任务 L<月日>-<序号>，以后派活沿用同一个'), question: S('具体问题'), options: { type: 'array', items: { type: 'string' }, description: '可选项（可选，最多 6 个）' }, recommend: { type: 'number', description: '你推荐第几个选项，从 1 数（可选）。有把握才写，理由写进问题里' }, replaces: S('要替换掉的旧等你定编号，如 Q1118-2（可选）') }, ['task', 'question']),
         run: (a) => this.askUser(obj(a)) },
+      { name: 'master_ask_withdraw', description: '撤回一件还没答的等你定：问错了、情况变了不用问了。要换个问法重新问，用 master_ask_user 的 replaces，不用先撤回。',
+        parameters: schema({ code: S('等你定编号，如 Q1118-2'), reason: S('为什么撤回，一句话（用户看得到）') }, ['code', 'reason']),
+        run: (a) => this.askWithdraw(obj(a)) },
       { name: 'master_ask_close', description: '用户在对话里（不是在看板上点）已经回答了某件等你定时，用它把那件结案，写上用户怎么答的。不结案的话它会一直挂在看板「等你定」里。',
         parameters: schema({ code: S('等你定编号，如 Q1118-2'), answer: S('用户的回答（照原话概括）') }, ['code', 'answer']),
         run: (a) => this.askClose(obj(a)) },
@@ -462,6 +467,7 @@ export class Core {
       if (u) all.push(u.by)
       sessions.push(u && u.summary.calls ? { ...s, usage: u.summary } : s)
     }
+    const dream = this.opts.dreamUsage?.(); if (dream?.size) all.push(dream) // G30：整理记忆花的也算
     const spent = summarizeUsage(mergeUsage(all), k => this.priceByKey(k))
     return { sessions, spent: { ...spent, currency, ...(spent.unpriced?.length ? { note: '没配单价的模型（unpriced）只计 token、不计入 cost' } : {}) } }
   }
@@ -667,21 +673,62 @@ export class Core {
     })
   }
 
+  /** 今天还没用过的轻任务编号（任务和提问都算用过，答过的也算）。 */
+  private nextLight(): string {
+    const head = `L${bjtStamp(this.clock()).slice(5, 10).replace('-', '')}-`
+    const used = [...this.store.listTasks().map(t => t.id), ...this.store.askedTasks()].filter(x => x.startsWith(head)).map(x => Number(x.slice(head.length)))
+    return `${head}${Math.max(0, ...used) + 1}`
+  }
+
   async askUser(a: Record<string, unknown>) {
-    const task = str(a, 'task', { required: true, pattern: TASK_ID })!
+    let task: string
+    // G32-1：还没建任务时模型不知道 task 填什么，会先错一次 ⇒ 报错里直接给一个能用的
+    try { task = str(a, 'task', { required: true, pattern: TASK_ID, hint: '重任务 T005，轻任务 L1103-1' })! } catch (e) { throw new ToolInputError(`${(e as Error).message}。还没建任务就填 ${this.nextLight()}，以后派这件活沿用它`) }
     const question = str(a, 'question', { required: true, max: 500 })!
     const options = Array.isArray(a.options) ? a.options.filter((o): o is string => typeof o === 'string').slice(0, 6) : []
+    // G28：推荐第几个（从 1 数，和用户看到的一致）
+    const rec = a.recommend === undefined || a.recommend === null ? null : Number(a.recommend)
+    if (rec !== null && (!Number.isInteger(rec) || rec < 1 || rec > options.length)) throw new ToolInputError(`recommend 是推荐第几个选项，从 1 数，现在有 ${options.length} 个选项`)
+    const same = (x: string) => x.normalize('NFKC').replace(/\s+/g, '')
+    const codes = str(a, 'replaces', { max: 20 })
+    const old = codes ? this.openAsk(codes) : this.store.openAsks().find(q => q.task === task && same(q.question) === same(question))
+    if (old) this.notPending(old, '替换')
     const at = bjtIso(this.clock())
-    const note = this.openAsksNote(task) // G14 审稿 SHOULD 7 ③：同一件任务上还挂着别的等你定 ⇒ 提醒对话里答过的要结案
-    const id = this.store.addAsk({ task, question, options, at })
-    const code = this.store.getAsk(id)!.code
-    this.store.addEvent({ at, task, type: 'ask/open', data: { id, code, question, options } })
-    return { id, code, task, question, options, ...(note ? { note } : {}) }
+    return this.store.tx(() => {
+      const id = this.store.addAsk({ task, question, options, at, recommended: rec === null ? null : rec - 1 })
+      const code = this.store.getAsk(id)!.code
+      if (old) {
+        this.store.closeAsk(old.id, { answer: null, by: 'replaced', at, replacedBy: code })
+        this.store.addEvent({ at, task: old.task, type: 'ask/replaced', data: { id: old.id, code: old.code, by: code } })
+      }
+      const note = this.openAsksNote(task, id) // G14 审稿 SHOULD 7 ③：同一件任务上还挂着别的等你定 ⇒ 提醒对话里答过的要结案
+      this.store.addEvent({ at, task, type: 'ask/open', data: { id, code, question, options, ...(rec === null ? {} : { recommend: rec }) } })
+      return { id, code, task, question, options, ...(rec === null ? {} : { recommend: rec }), ...(old ? { replaced: old.code } : {}), ...(note ? { note } : {}) }
+    })
+  }
+  private openAsk(code: string): AskRow {
+    const ask = this.store.findAskByCode(code)
+    if (!ask) throw new ToolInputError(`没有等你定 ${code}`)
+    if (ask.state !== 'open') throw new ToolInputError(`${code} 已经结案了（${ask.answer ?? (ask.closed_by === 'replaced' ? `换成了 ${ask.replaced_by}` : '撤回了')}）`)
+    return ask
+  }
+  /** G28：用户已经在卡片上选了、还没发出（10 秒内可以改主意）⇒ 以用户的为准，总管这边先别动。不说他选了什么：还可能改。 */
+  private notPending(ask: AskRow, what: string): void {
+    if (ask.pending !== null) throw new ToolInputError(`用户刚在卡片上答了 ${ask.code}，答案马上就到，不能${what}。先结束本轮，等答案来了再说。`)
+  }
+  /** G28：问错了 / 不用问了 ⇒ 撤回。 */
+  async askWithdraw(a: Record<string, unknown>) {
+    const ask = this.openAsk(str(a, 'code', { required: true, max: 20 })!); const reason = str(a, 'reason', { required: true, max: 200 })!
+    this.notPending(ask, '撤回')
+    const at = bjtIso(this.clock())
+    this.store.closeAsk(ask.id, { answer: reason, by: 'withdrawn', at })
+    this.store.addEvent({ at, task: ask.task, type: 'ask/withdrawn', data: { id: ask.id, code: ask.code, reason } })
+    return { code: ask.code, id: ask.id, task: ask.task, state: 'withdrawn' }
   }
 
   /** G14 审稿 SHOULD 7 ③：这件任务还挂着等你定时，给总管的一句提示（用户在对话里答过的要用 master_ask_close 结案）。 */
-  openAsksNote(task: string): string | undefined {
-    const open = this.store.openAsks().filter(q => q.task === task)
+  openAsksNote(task: string, except?: number): string | undefined {
+    const open = this.store.openAsks().filter(q => q.task === task && q.id !== except)
     if (!open.length) return undefined
     return `${task} 还挂着等你定 ${open.map(q => q.code ?? `#${q.id}`).join('、')}：用户要是已经在对话里答了，用 master_ask_close 结案，不然它会一直挂在看板上`
   }
@@ -754,6 +801,11 @@ export class Core {
   /** 巡检 / 保底真把总管叫醒了：记一笔（同一时刻只记最近一次）。 */
   noteWake(source: 'patrol' | 'schedule', keys: string[]): void {
     this.store.setMeta('wake:pending', JSON.stringify({ at: this.clock(), source, keys }))
+  }
+  /** G32-1：巡检半路并进了总管正在跑的一轮（或和用户的话一起到）⇒ 不是它叫醒的，这一笔不算。 */
+  noteStep(sessionId: string, step: number, messages: Array<{ id?: unknown; source?: { kind?: string } }>): void {
+    if (sessionId !== this.masterId || !messages.some(m => String(m?.id).startsWith(`${SOURCE_KIND}:patrol:`))) return
+    if (step > 1 || messages.some(m => m?.source?.kind === 'user')) this.store.setMeta('wake:pending', 'null')
   }
   /** 总管这一轮调了哪些工具（入口在 tools/pre-execute 里调）。 */
   noteToolCall(sessionId: string, name: string | undefined): void {
@@ -830,14 +882,14 @@ export class Core {
     return { id, state: 'cancelled' }
   }
 
-  /** 心跳里调：到点的提醒投给总管（followup，会叫醒）；实例没开 / 暂停中错过的，补投并写明晚了多久。投不出去（限频）留到下次。 */
+  /** 心跳里调：到点的提醒投给总管（插话，会叫醒）；实例没开 / 暂停中错过的，补投并写明晚了多久。投不出去（限频）留到下次。 */
   fireReminders(): number {
     const now = this.clock(); let n = 0
     for (const r of this.store.reminders('pending')) {
       if (r.at_ms > now) break
       const late = now - r.at_ms > 5 * 60_000 ? `（原定 ${bjtStamp(r.at_ms)}，晚了 ${Math.round((now - r.at_ms) / 60_000)} 分钟：实例没开或项目暂停中）` : ''
       try {
-        this.systemNotify({ key: `reminder:${r.id}`, to: this.masterId, mode: 'followup', label: '到点提醒', ...(r.task ? { task: r.task } : {}),
+        this.systemNotify({ key: `reminder:${r.id}`, to: this.masterId, label: '到点提醒', ...(r.task ? { task: r.task } : {}),
           text: `到点提醒 #${r.id}${r.task ? `（${r.task}）` : ''}：${r.text}\n（这是你 ${bjtStamp(Date.parse(r.created_at))} 用 master_remind 挂的${late ? `；${late.slice(1, -1)}` : ''}）` })
       } catch { continue }
       this.store.setReminderState(r.id, 'done', bjtIso(now)); n++
@@ -849,11 +901,10 @@ export class Core {
   async askClose(a: Record<string, unknown>) {
     const code = str(a, 'code', { required: true, max: 20 })!
     const answer = str(a, 'answer', { required: true, max: 500 })!
-    const ask = this.store.openAsks().find(q => q.code === code) ?? this.store.findAskByCode(code)
-    if (!ask) throw new ToolInputError(`没有等你定 ${code}`)
-    if (ask.state !== 'open') throw new ToolInputError(`${code} 已经结案了（${ask.answer ?? ''}）`)
+    const ask = this.openAsk(code)
+    this.notPending(ask, '替他结案')
     const at = bjtIso(this.clock())
-    this.store.answerAsk(ask.id, answer, at)
+    this.store.closeAsk(ask.id, { answer, by: 'master', at })
     this.store.addEvent({ at, task: ask.task, type: 'ask/answered', data: { id: ask.id, answer, to: this.masterId, via: 'conversation' } })
     return { code, id: ask.id, task: ask.task, state: 'answered' }
   }
@@ -877,7 +928,7 @@ export class Core {
     const quiet = closed || state === '进展' || state === '等待'
     const lateNote = closed ? `【已结案任务的迟到回报：${task} 已是「${cur.state}」，这条回报不改任务状态】\n` : ''
     const result = this.store.tx(() => {
-      const r = this.enqueue({ key: `report:${task}:${state}:${hash(action + '\n' + (ask ?? '') + '\n' + body)}`, from: caller, to: this.masterId, task, mode: quiet ? 'inject' : 'followup',
+      const r = this.enqueue({ key: `report:${task}:${state}:${hash(action + '\n' + (ask ?? '') + '\n' + body)}`, from: caller, to: this.masterId, task, mode: quiet ? 'inject' : 'steer',
         text: `${lateNote}${body ? `${line}\n${clipBody(body)}` : line}${!closed && cur.kind === 'light' && state === '完成' ? `\n\n【轻任务 ${task} 已按「完成」结案。你核对完产物后用 master_review 记一笔（通过 / 打回），看板时间线上才看得到验收】` : ''}`, summary: closed ? `迟到回报 ${line}` : line, label: closed ? '已结案任务的迟到回报' : '回报' })
       if (r.status === 'queued') {
         if (!closed) this.store.updateTask(task, { state: taskState, gate: this.taskGateFor(task, cur.gate, gate) }, at)
@@ -979,8 +1030,8 @@ export class Core {
 
   private async idleCheck(sessionId: string, started: number): Promise<void> {
     if (this.port.status(sessionId) === 'running') return
-    // G8：项目暂停中不提醒总管（不叫醒模型）；记一笔，看得出是暂停挡掉的
-    if (pausedInfo(this.store)) { this.store.addEvent({ at: bjtIso(this.clock()), session: sessionId, type: 'reminder/paused', data: { started } }); return }
+    // G8 / G27：项目暂停中、全部停下时不提醒总管（不叫醒模型）；记一笔，看得出是被挡掉的
+    if (isQuiet(this.store)) { this.store.addEvent({ at: bjtIso(this.clock()), session: sessionId, type: 'reminder/paused', data: { started } }); return }
     const t = this.store.getTurn(sessionId)
     if (!t || t.started_ms !== started) return // 之后又开了新一轮，交给那一轮判断
     if ((t.last_report_ms ?? -1) >= started) return
@@ -994,7 +1045,7 @@ export class Core {
     const last = ((await this.port.lastAssistantText(sessionId)) ?? '（没有文字输出）').slice(0, 600)
     const text = `${sessionId} 一轮结束了，但没有用 master_report 回报（在途任务：${active.map(t => `${t.id}[${t.state}]`).join('、')}）。它最后说：\n${last}`
     try {
-      this.enqueue({ key: `idle:${sessionId}:${started}`, from: SYSTEM_ID, to: this.masterId, task: active[0]!.id, mode: 'followup', text, label: '空闲提醒' })
+      this.enqueue({ key: `idle:${sessionId}:${started}`, from: SYSTEM_ID, to: this.masterId, task: active[0]!.id, mode: 'steer', text, label: '空闲提醒' })
     } catch { /* 限频等：下一轮再说 */ }
   }
 
@@ -1204,9 +1255,13 @@ export class Core {
     mem.docs.write('board.md', lines.join('\n'), 'board')
   }
 
-  /** 插件内部发的系统消息（巡检、重活结束等）。 */
+  /**
+   * 插件内部发的系统消息（巡检、重活结束等）。
+   * G32-1：没写 mode 的，发给总管用插话（忙时并进它当前这一轮，空闲照样叫醒），发给成员照旧排队（是下一件事，不插进手上这件）。
+   * 宿主每开一轮只从队列取一条：发给总管的也排队的话，它忙一阵就要一条一轮地重看早就知道的回报。
+   */
   systemNotify(input: { key: string; to: string; text: string; label: string; task?: string | null; mode?: 'followup' | 'inject' }): void {
-    this.enqueue({ key: input.key, from: SYSTEM_ID, to: input.to, task: input.task ?? null, mode: input.mode ?? 'followup', text: input.text, label: input.label })
+    this.enqueue({ key: input.key, from: SYSTEM_ID, to: input.to, task: input.task ?? null, mode: input.mode ?? (input.to === this.masterId ? 'steer' : 'followup'), text: input.text, label: input.label })
   }
 
   /** 用户在看板上把任务标完成 / 取消（终态）。通知总管（不唤醒）和负责的执行会话。 */

@@ -36,7 +36,7 @@ function setup(opts: Partial<CoreOptions> = {}) {
   })
   const runTimers = async () => { const due = timers.filter(t => t.at <= clock()); for (const t of due) { timers.splice(timers.indexOf(t), 1); t.fn() } await new Promise(r => setTimeout(r, 5)) }
   const pport = new FakePanelPort()
-  const panel = new PanelService(store, core, new Attribution(store, core, clock), pport, clock)
+  const panel = new PanelService(store, core, new Attribution(store, core, clock), pport, clock, { undoMs: 0 })
   const patrol = new Patrol(store, core, mem, clock, { stallMs: 10 * 3600_000, longRunMs: 10 * 3600_000 })
   return { dir, clock, store, dport, sport, core, runTimers, pport, panel, patrol }
 }

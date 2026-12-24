@@ -52,7 +52,7 @@ describe('G14 审稿 MUST 2：答掉一件等你定，不再叫醒总管', () =>
     expect(s.patrol.findings().filter(f => f.key.startsWith('ask')).map(f => f.key).sort()).toEqual(expect.arrayContaining([expect.stringMatching(/^ask:\d+$/), expect.stringMatching(/^ask:\d+$/)]))
     expect(s.patrol.tick()).toBe('reported'); await flush()
     expect(s.patrolMsgs()).toHaveLength(1)
-    s.store.answerAsk(q1.id, 'A', new Date().toISOString())
+    s.store.closeAsk(q1.id, { answer: 'A', by: 'user', at: new Date().toISOString() })
     expect(s.patrol.tick()).toBe('quiet'); await flush()
     expect(s.patrolMsgs()).toHaveLength(1)
     await s.core.askUser({ task: 'L1118-1', question: '第三问？', options: ['A'] })
@@ -70,7 +70,7 @@ class FakePanelPort implements PanelPort {
 async function panelRig() {
   const s = await realRig()
   const attrib = new Attribution(s.store, s.core, s.clock)
-  const panel = new PanelService(s.store, s.core, attrib, new FakePanelPort(), s.clock)
+  const panel = new PanelService(s.store, s.core, attrib, new FakePanelPort(), s.clock, { undoMs: 0 })
   const tool = (caller: string, name: string) => { const t = s.core.toolsFor(caller).find(x => x.name === name); if (!t) throw new Error(`${caller} 没有 ${name}`); return (a: unknown) => t.run(a, caller) }
   return { ...s, attrib, panel, tool }
 }

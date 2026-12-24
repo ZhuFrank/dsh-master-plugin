@@ -12,6 +12,7 @@ import { it, expect, afterAll } from 'vitest'
 import { createSandbox, launchChrome, freePort, type Sandbox, type CdpPage, E2E_WORK, E2E_SANDBOX } from '@dsh-master/testkit'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
+const host03 = /^0\.3\./.test(execFileSync('dsh', ['--version'], { encoding: 'utf8' }).trim().replace(/^v/, '')) // G24
 const call = (tool: string, args: unknown) => `CALL ${tool} ${JSON.stringify(args)}`
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const cleanups: Array<() => Promise<void>> = []
@@ -32,7 +33,9 @@ it('G8：看板暂停 / 恢复项目总管，master_pause，重启后仍暂停',
   const run = async (sid: string, text: string) => { await sb.post('/dsh-master-debug/prompt', { sessionId: sid, text }); await quiet() }
   const events = (type: string) => sb.get(`/dsh-master-debug/events?project=alpha&type=${encodeURIComponent(type)}`) as Promise<any[]>
   const mySchedules = async () => (((await sb.get('/dsh-master-debug/schedules')) ?? []) as any[]).filter(c => c.sessionId === 'ui-m' && String(c.title).startsWith('dsh-master 定时巡检保底') && c.status !== 'inactive')
-  const schedReqs = () => sb.mock.requests().filter(r => r.messages.some(m => m.role === 'user' && m.text.includes(MARK)) && r.messages.some(m => m.text.includes('# 你是总管（会话 ui-m）')))
+  // G24：DSH 0.3.0 会话中途改了总管守则（比如加上「已暂停」那段）时，宿主把整段守则当一条 <system-reminder> 用户消息补发，
+  // 守则正文里本来就写着「定时巡检保底消息」⇒ 只数真正投进来的保底消息，不数守则更新提醒
+  const schedReqs = () => sb.mock.requests().filter(r => r.messages.some(m => m.role === 'user' && m.text.includes(MARK) && !m.text.trimStart().startsWith('<system-reminder>')) && r.messages.some(m => m.text.includes('# 你是总管（会话 ui-m）')))
 
   // ── 开张、建成员、等定时保底建好 ──
   await sb.post('/dsh-master-debug/create', { id: 'ui-m', cwd: alpha })
@@ -79,6 +82,10 @@ it('G8：看板暂停 / 恢复项目总管，master_pause，重启后仍暂停',
   const hi = sb.mock.requests().find(r => r.messages.some(m => m.role === 'user' && m.text.includes('PAUSED-HI')))!
   expect(hi.tools).toEqual(expect.arrayContaining(['master_dispatch', 'master_review', 'master_sessions']))
   expect(hi.messages.some(m => m.text.includes('## 这个项目已暂停'))).toBe(true)
+  // G24：DSH 0.3.0 中途改系统提示会把变了的那一段补发一遍 ⇒ 「已暂停」拆成单独一段后，补发的只有这一小段，不该连整段守则一起重发
+  const reminders = hi.messages.filter(m => m.role === 'user' && m.text.trimStart().startsWith('<system-reminder>'))
+  expect(reminders.some(m => m.text.includes('## 这个项目已暂停') && m.text.includes('# 你是总管')), '暂停只补发暂停那一小段，不重发整段守则').toBe(false)
+  if (host03) expect(reminders.some(m => m.text.includes('## 这个项目已暂停')), '0.3.0 上暂停段是补发进来的').toBe(true)
 
   // ── 重启后仍是暂停：不重建定时保底 ──
   await p.close()
@@ -99,6 +106,8 @@ it('G8：看板暂停 / 恢复项目总管，master_pause，重启后仍暂停',
   // 恢复后保底照常：还没见过的发现（等你定）让它叫醒模型
   const n0 = schedReqs().length
   await sb.waitFor('恢复后保底叫醒了模型', () => schedReqs().length > n0 || undefined, 150_000)
+  // G24：0.3.0 上恢复后暂停段变空，宿主补发「dsh-master-paused 不再适用」，总管不会还以为自己暂停着
+  if (host03) expect(schedReqs().at(-1)!.messages.some(m => m.text.includes('The earlier instructions from dsh-master-paused no longer apply')), '恢复后要撤掉暂停段').toBe(true)
 
   // ── 总管自己调 master_pause：同样暂停（by = 总管），没有 master_resume ──
   await quiet()

@@ -29,8 +29,8 @@ describe('Core · 角色', () => {
   it('不在花名册的会话一个 dsh-master 工具都没有', () => {
     expect(s.core.toolsFor('session-random')).toEqual([])
   })
-  it('总管有 16 个总管工具（G14 加 master_ask_close、master_remind / master_reminders / master_remind_cancel；G20 加 master_models、master_set_model）、没有 master_report；执行会话只有 master_report（无记忆层时）', async () => {
-    expect(s.core.toolsFor(MASTER_ID).map(t => t.name).sort()).toEqual(['master_ask_close', 'master_ask_user', 'master_close', 'master_dispatch', 'master_link', 'master_models', 'master_patrol', 'master_remind', 'master_remind_cancel', 'master_reminders', 'master_review', 'master_send', 'master_sessions', 'master_set_model', 'master_spawn', 'task_spec_write'])
+  it('总管有 17 个总管工具（G28 加 master_ask_withdraw；G14 加 master_ask_close、master_remind / master_reminders / master_remind_cancel；G20 加 master_models、master_set_model）、没有 master_report；执行会话只有 master_report（无记忆层时）', async () => {
+    expect(s.core.toolsFor(MASTER_ID).map(t => t.name).sort()).toEqual(['master_ask_close', 'master_ask_user', 'master_ask_withdraw', 'master_close', 'master_dispatch', 'master_link', 'master_models', 'master_patrol', 'master_remind', 'master_remind_cancel', 'master_reminders', 'master_review', 'master_send', 'master_sessions', 'master_set_model', 'master_spawn', 'task_spec_write'])
     await tool(s.core, MASTER_ID, 'master_spawn')({ name: 'a', cwd: tmpdir('a'), title: 'A' })
     expect(s.core.toolsFor('exec-a').map(t => t.name)).toEqual(['master_report'])
   })
@@ -78,7 +78,7 @@ describe('Core · 派活 / 回报 / 验收', () => {
     expect(s.dport.received('exec-a')).toHaveLength(1)
     expect(s.store.events({ type: 'task/dispatched' })).toHaveLength(1)
   })
-  it('回报：状态值受限；状态行时间由插件按北京时间填；就绪 followup 唤醒总管，进展 inject 不打断', async () => {
+  it('回报：状态值受限；状态行时间由插件按北京时间填；就绪唤醒总管，进展 inject 不打断', async () => {
     await tool(s.core, MASTER_ID, 'master_dispatch')({ ...heavy })
     const report = tool(s.core, 'exec-a', 'master_report')
     await expect(report({ task: 'T005', state: '搞定了', action: 'x' })).rejects.toThrow(/state 只能是/)
@@ -89,7 +89,7 @@ describe('Core · 派活 / 回报 / 验收', () => {
     expect(r2.line).toBe('[T005] 状态=就绪 ｜时间：2026-11-03 0713 ｜当前动作：G1 写完 ｜要你定：用 A 还是 B？')
     await flush()
     const modes = s.dport.calls.filter(c => c.to === MASTER_ID).map(c => c.mode)
-    expect(modes).toEqual(['inject', 'followup'])
+    expect(modes).toEqual(['inject', 'steer']) // G32-1：发给总管的改插话
     expect(s.store.getTask('T005')?.state).toBe('待验收')
   })
   it('验收：打回 → 任务「打回」并把意见发给执行会话；通过且 final → 完成', async () => {

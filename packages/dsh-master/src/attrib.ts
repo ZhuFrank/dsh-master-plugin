@@ -47,13 +47,15 @@ export class Attribution {
   }
 
   /** pre-step：识别这一步里的 @任务 / @会话 / 插件转来的消息，记归属，按需在这一步末尾附一条说明。 */
-  processStep(agentId: string, turn: number, messages: any[]): StepResult {
+  processStep(agentId: string, turn: number, messages: any[], step = 1): StepResult {
     const role = this.core.roleOf(agentId)
     if (!role || !Number.isInteger(turn) || turn < 1) return { messages, changed: false }
     this.turnOf.set(agentId, turn)
     const now = this.clock()
     const atTasks = new Set<string>(); const textTasks = new Set<string>(); const sessions = new Set<string>()
-    let excerpt: string | undefined; let changed = false
+    let excerpt: string | undefined; let relayed: string | undefined; let changed = false
+    // G32-1：半路插进来的、和用户的话同一步到的回报，不是这一轮的由头 ⇒ 只记「也提到」，也不当摘要
+    const merged = step > 1 || messages.some(m => m?.source?.kind === 'user')
     const out = messages.map(m => {
       const kind = m?.source?.kind
       if (kind === 'user') {
@@ -70,11 +72,12 @@ export class Attribution {
       }
       if (kind === 'dsh-master' && m?.source?.form === 'relay') {
         const text = textOf(m); const task = relayTask(text)
-        if (task && this.exists(task)) this.record(agentId, turn, task, LAYER.TOOL, '插件转来的消息带任务号')
-        excerpt ??= text.replace(/^\[dsh-master 消息[^\n]*\n?/, '').replace(/\s+/g, ' ').trim().slice(0, 160)
+        if (task && this.exists(task)) this.record(agentId, turn, task, merged ? LAYER.MERGED : LAYER.TOOL, '插件转来的消息带任务号')
+        if (!merged) relayed ??= text.replace(/^\[dsh-master 消息[^\n]*\n?/, '').replace(/\s+/g, ' ').trim().slice(0, 160)
       }
       return m
     })
+    excerpt ??= relayed
     if (excerpt) this.store.setTurnText({ session: agentId, turn, at: bjtIso(now), at_ms: now, excerpt })
     for (const t of atTasks) this.record(agentId, turn, t, LAYER.AT_TASK, '@任务')
     for (const t of textTasks) this.record(agentId, turn, t, LAYER.TEXT, '正文提到')

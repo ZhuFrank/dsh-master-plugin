@@ -13,6 +13,20 @@ export const PANEL_LIMITS = {
 
 
 /**
+ * G26 ②：Origin 和 Host 是不是同一个「主机 + 端口」。照宿主的 isSameAuthorityOrigin：用 Origin 的协议去解析 Host 再比，
+ * 反向代理把默认端口写进 Host（https 的 :443、http 的 :80）时两边归一成一样；别的端口、别的主机照样不等。
+ * Host 只认光秃秃的「主机[:端口]」：带 @ / ? # 的不交给 URL 解析去「修好」。
+ */
+function sameAuthority(origin: string, host: string | null): boolean {
+  if (!host || /[\s/?#@\\]/.test(host)) return false
+  try {
+    const o = new URL(origin)
+    if (o.protocol !== 'http:' && o.protocol !== 'https:') return false
+    return new URL(`${o.protocol}//${host}`).host === o.host
+  } catch { return false }
+}
+
+/**
  * POST 防跨站：带自定义头（简单请求带不上，跨站必须先预检，而宿主和插件都不回 CORS 头）、Content-Type 必须是 json；
  * 带了 Origin 的还必须同源。
  */
@@ -27,10 +41,7 @@ export function checkPost(req: Request): string | undefined {
   // 又替你应答预检、回 CORS 头，这道防线就失效——那是代理的配置问题，见 README。
   const origin = req.headers.get('origin')
   if (origin !== null) {
-    const host = req.headers.get('host')
-    let originHost: string | undefined
-    try { const u = new URL(origin); if (u.protocol === 'http:' || u.protocol === 'https:') originHost = u.host } catch { /* 无效 */ }
-    if (!host || originHost === undefined || originHost !== host.toLowerCase()) return 'origin 不是本服务'
+    if (!sameAuthority(origin, req.headers.get('host'))) return 'origin 不是本服务'
   }
   if (req.headers.get('x-dsh-master') !== '1') return '缺少 x-dsh-master 请求头'
   const ct = (req.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
@@ -90,14 +101,23 @@ export function viewState(t: TaskRow, now: number, openAsk: Set<string>, focus: 
   return { archived, hidden: !archived && marks.hidden.has(t.id) }
 }
 
+const posInt = (v: unknown): boolean => typeof v === 'number' && Number.isInteger(v) && v > 0
 // ---------------- 动作 ----------------
 export type PanelAction =
   | { action: 'answer'; ask: number; answer: string }
+  /** G28：选了还没发出的撤回 */
+  | { action: 'answer-undo'; ask: number }
+  /** G30：做梦（整理记忆） */
+  | { action: 'dream-switch'; on: boolean } | { action: 'dream-model'; model: string | null } | { action: 'dream-run' }
+  | { action: 'dream-apply'; id: number; picks: number[] } | { action: 'dream-dismiss'; id: number } | { action: 'dream-undo'; id: number } | { action: 'dream-protect'; name: string; on: boolean }
   | { action: 'done'; task: string; note?: string }
   | { action: 'cancel'; task: string; note?: string }
   | { action: 'confirm_tag'; session: string; turn: number; task: string }
   | { action: 'pause'; reason?: string }
   | { action: 'resume' }
+  /** G27：全部停下 / 继续（入口里处理，不经 PanelService） */
+  | { action: 'stop-all' }
+  | { action: 'continue-all' }
   /** G11-3：任务置顶到「★ Focus」区（存项目库，手机电脑一致） */
   | { action: 'focus'; task: string; on: boolean }
   /** G14 ⑨：收起 / 取消收起 / 归档 / 恢复（存项目库） */
@@ -129,6 +149,18 @@ export function validateAction(body: unknown): PanelAction | { error: string } {
       const answer = s('answer', 2000); if (isErr(answer)) return answer
       return { action: 'answer', ask: b.ask, answer: answer! }
     }
+    case 'dream-switch': return typeof b.on === 'boolean' ? { action: 'dream-switch', on: b.on } : { error: 'on 必须是 true / false' }
+    case 'dream-model': return b.model === null || (typeof b.model === 'string' && /^[^/\s]+\/\S+$/.test(b.model) && b.model.length <= 200) ? { action: 'dream-model', model: b.model as string | null } : { error: 'model 写成 提供方/模型，或 null（用默认模型）' }
+    case 'dream-run': return { action: 'dream-run' }
+    case 'dream-apply':
+      if (!posInt(b.id)) return { error: 'id 必须是正整数' }
+      if (!Array.isArray(b.picks) || b.picks.length > 50 || b.picks.some((x: unknown) => typeof x !== 'number' || !Number.isInteger(x) || x < 0)) return { error: 'picks 是要采用的第几条（从 0 数）' }
+      return { action: 'dream-apply', id: b.id as number, picks: b.picks as number[] }
+    case 'dream-dismiss': case 'dream-undo': return posInt(b.id) ? { action: b.action, id: b.id as number } : { error: 'id 必须是正整数' }
+    case 'dream-protect': return typeof b.name === 'string' && /^[a-z0-9-]{1,120}$/.test(b.name) && typeof b.on === 'boolean' ? { action: 'dream-protect', name: b.name, on: b.on } : { error: 'name / on 不对' }
+    case 'answer-undo':
+      if (typeof b.ask !== 'number' || !Number.isInteger(b.ask) || b.ask <= 0) return { error: 'ask 必须是正整数' }
+      return { action: 'answer-undo', ask: b.ask }
     case 'done': case 'cancel': {
       const task = s('task', 20); if (isErr(task)) return task
       if (!TASK_ID.test(task!)) return { error: 'task 格式不对' }
@@ -149,6 +181,7 @@ export function validateAction(body: unknown): PanelAction | { error: string } {
       return { action: 'pause', ...(reason ? { reason } : {}) }
     }
     case 'resume': return { action: 'resume' }
+    case 'stop-all': case 'continue-all': return { action: b.action }
     case 'focus': {
       const task = s('task', 20); if (isErr(task)) return task
       if (!TASK_ID.test(task!)) return { error: 'task 格式不对' }

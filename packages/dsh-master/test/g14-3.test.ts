@@ -29,7 +29,7 @@ async function ready() {
   const dport = new FakeDeliveryPort()
   const core = new Core(store, new Delivery(store, dport, clock), new FakeSessionPort(), clock, { idleGraceMs: 2000, mem, timer: () => () => {} })
   const pport = new FakePanelPort()
-  const panel = new PanelService(store, core, new Attribution(store, core, clock), pport, clock)
+  const panel = new PanelService(store, core, new Attribution(store, core, clock), pport, clock, { undoMs: 0 })
   const patrol = new Patrol(store, core, mem, clock, { stallMs: 10 * 3600_000, longRunMs: 10 * 3600_000 })
   await core.ensureMaster(tmpdir('m'))
   await core.spawn({ name: 'a', cwd: tmpdir('a'), title: 'A' }, MASTER_ID)

@@ -78,8 +78,10 @@ it('G5-E ⑤：等你点提醒（只提醒、不代批）', async () => {
   await prompt('plain-q', call('ask_user_question', { questions: [{ id: 'q2', question: '第二问：要不要继续？', options: [{ label: '继续' }, { label: '停' }] }] }))
   await p.waitFor('弹了等你点的通知', `window.__notes.some(n=>String(n.body).includes('第二问'))`, 30_000)
   expect(await p.ev(`window.__focus`)).toBe(0)
+  expect(await p.ev(`[...document.querySelectorAll('[role=radio]')].some(b=>b.getClientRects().length)`), '点之前不在那个会话').toBe(false)
   await p.ev(`window.__notes.find(n=>String(n.body).includes('第二问')).onclick()`)
   expect(await p.ev(`window.__focus`)).toBe(1)
-  await p.waitFor('点通知跳到那个会话', `[...document.querySelectorAll('*')].some(e=>e.children.length===0&&e.textContent.includes('第二问：要不要继续？'))&&[...document.querySelectorAll('button,[role=option],[role=radio]')].some(b=>b.textContent.includes('继续'))`, 15_000)
+  // G29：要看到那道题的选项。只找「第二问」几个字不行：看板横幅上也有，不跳也会过
+  await p.waitFor('点通知跳到那个会话', `[...document.querySelectorAll('[role=radio]')].some(b=>b.getClientRects().length&&b.textContent.trim().endsWith('停'))`, 15_000)
   await p.close()
 }, 180_000)
