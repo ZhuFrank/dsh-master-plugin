@@ -184,10 +184,11 @@ describe('G27 插件自己也安静', () => {
     hold = false; await d.pump(); expect(port.calls.map(c => c.messageId)).toEqual(['dsh-master:a']); expect(s.deliveriesByState('pending')).toHaveLength(2)
     port.deliver = deliver; hold = false; await d.pump(); expect(port.calls.map(c => c.messageId)).toEqual(['dsh-master:a', 'dsh-master:b', 'dsh-master:c'])
   })
-  it('停着的项目排着的重活不开跑，别的项目照跑', async () => {
+  // Windows 上命令外面会包一层 PowerShell（设编码、带出退出码）⇒ 看里面单独成行的那句
+  it.each(['darwin', 'win32'] as const)('停着的项目排着的重活不开跑，别的项目照跑（%s）', async platform => {
     const s = tmpStore(); const spawned: string[] = []; let hold = true
-    const q = new HeavyQueue(s, fakeClock(), { logDir: tmpdir('g27h'), freeGb: () => 32, guard: () => undefined, onDone: () => {}, hold: x => hold && x === 'alpha.x',
-      spawn: ((_c: string, a: string[]) => { spawned.push(a.at(-1)!); return { on: (k: string, f: any) => { if (k === 'exit') setImmediate(() => f(0)) } } }) as any })
+    const q = new HeavyQueue(s, fakeClock(), { logDir: tmpdir('g27h'), freeGb: () => 32, guard: () => undefined, onDone: () => {}, hold: x => hold && x === 'alpha.x', platform,
+      spawn: ((_c: string, a: string[]) => { spawned.push(a.at(-1)!.split('\n').find(l => l === 'A' || l === 'B') ?? a.at(-1)!); return { on: (k: string, f: any) => { if (k === 'exit') setImmediate(() => f(0)) } } }) as any })
     await q.submit({ session: 'alpha.x', label: '停着的', command: 'A', cwd: '/', minFreeGb: 1 }); await q.submit({ session: 'beta.y', label: '别的', command: 'B', cwd: '/', minFreeGb: 1 })
     await new Promise(r => setTimeout(r, 30)); expect(spawned).toEqual(['B']); expect(q.jobs().find(j => j.label === '停着的')!.state).toBe('queued')
     hold = false; q.tick(); await new Promise(r => setTimeout(r, 30)); expect(spawned).toEqual(['B', 'A'])
