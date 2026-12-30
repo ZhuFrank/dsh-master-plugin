@@ -2,6 +2,11 @@
 
 **English** · [中文](https://github.com/ZhuFrank/dsh-master-plugin/blob/main/README.zh-CN.md)
 
+> **⚠ DSH 0.4.0 is not supported yet.** dsh-master 0.3.0 cannot be installed or loaded on DSH 0.4.0. A compatible version is in progress.
+>
+> - **Installing from the command line, and you have never installed DSH 0.4.0**: install this DSH version, `npm install -g @deepseek-ai/dsh@0.3.0-rc.5`, then install the plugin as described in [Install](#install).
+> - **You have already opened DSH 0.4.0**: do not go back to an older version, or your workspace list will be empty. Please wait for the compatible version.
+
 **A project lead for DeepSeek Harness.** Open a session in a project folder with the *dsh-master 总管* preset, and that session becomes the folder's **master**. It breaks your requests into tasks, hands them to **member sessions**, collects their structured reports, and stops at every **gate** until the work has been checked. It runs as a plain DSH plugin bundle. There is no external service and no cloud component, and its state lives on your own machine.
 
 ![The dsh-master board: what needs you, a question with clickable answers, finished work (demo project, mock model)](https://raw.githubusercontent.com/ZhuFrank/dsh-master-plugin/main/docs/images/board.png)

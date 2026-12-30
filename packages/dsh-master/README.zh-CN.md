@@ -2,6 +2,11 @@
 
 [English](https://github.com/ZhuFrank/dsh-master-plugin/blob/main/README.md) · **中文**
 
+> **⚠ 暂不支持 DSH 0.4.0。** dsh-master 0.3.0 还不能在 DSH 0.4.0 上安装和加载，适配版正在做。
+>
+> - **用命令行安装、还没装过 DSH 0.4.0 的**：请指定版本装 DSH，`npm install -g @deepseek-ai/dsh@0.3.0-rc.5`，再照下面的[安装](#安装)装插件。
+> - **已经打开过 DSH 0.4.0 的**：不要退回旧版，否则工作区列表会是空的。请等适配版。
+
 **给 DeepSeek Harness 配一个「项目总管」。** 在一个项目文件夹里，用「dsh-master 总管」预设新建会话，这个会话就成了这个项目的**总管**。它的工作是：
 - 把你的要求拆成任务，派给**执行会话**；
 - 收它们的结构化回报；
