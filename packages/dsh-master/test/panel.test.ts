@@ -179,9 +179,13 @@ describe('面板 · 动作效果', () => {
 })
 
 describe('面板 · 客户端小工具', () => {
-  it('fileAddress 照宿主写法：工作区内转相对；工作区外保留开头 /', () => {
-    expect(fileAddress('master', '/w', '/w/docs/a b.md')).toBe('dsh-resource://file/session/master/docs/a%20b.md')
+  it('G37 fileAddress：一律写绝对路径（DSH 0.4.0 起相对路径打不开预览，旧版绝对路径也认）', () => {
+    expect(fileAddress('master', '/w', '/w/docs/a b.md')).toBe('dsh-resource://file/session/master//w/docs/a%20b.md')
     expect(fileAddress('master', '/w', '/x/y.md')).toBe('dsh-resource://file/session/master//x/y.md')
+    expect(fileAddress('master', '/w/', 'docs/a.md'), '相对路径按会话的目录补全').toBe('dsh-resource://file/session/master//w/docs/a.md')
+    expect(fileAddress('m', 'E:\\p', 'E:\\p\\a#1.md'), 'Windows：反斜杠换成 /，盘符的冒号不转').toBe('dsh-resource://file/session/m/E:/p/a%231.md')
+    expect(fileAddress('m', 'E:\\p', 'docs\\a.md')).toBe('dsh-resource://file/session/m/E:/p/docs/a.md')
+    expect(fileAddress('m', undefined, 'a.md'), '不知道目录就原样').toBe('dsh-resource://file/session/m/a.md')
   })
   it('stripHeader：只去掉开头那一段插件消息头', () => {
     expect(stripHeader('[dsh-master 消息 · 来自 master · 发给 exec-w · L1103-1 · 派活 · 2026-11-03 2108]（消息键 dispatch:L1103-1:-:57f6）派活：写')).toBe('派活：写')

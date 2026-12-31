@@ -2,6 +2,23 @@
 
 Earlier versions (0.1.0 – 0.2.3): see the notes on each [GitHub Release](https://github.com/ZhuFrank/dsh-master-plugin/releases).
 
+## 0.3.1
+
+### Added
+- **Works with DSH 0.4.x** as well as 0.2.x and 0.3.x, from one package. DSH 0.4.0 refused to install or load 0.3.0.
+  DSH 0.4.x itself is still a pre-release; DSH 0.4.1 has not been tested.
+
+### Fixed
+- **Files open from the board on DSH 0.4.0.** The preview now gets an absolute path; with the relative one the side panel
+  stayed empty, without an error.
+- After "stop everything", a background command that finished while everything was stopped now reports to the session
+  that ran it when you press continue, and the list shown before you continue mentions it. Until now a member that was
+  idle when you pressed stop only heard about it the next time someone spoke to it. Not specific to DSH 0.4.0.
+
+### Good to know
+- No database changes. Upgrade the plugin first, then DSH; the other order keeps your data too.
+- Once DSH 0.4.x has been opened, going back to DSH 0.3.x leaves the workspace list empty. See the README.
+
 ## 0.3.0
 
 ### Added

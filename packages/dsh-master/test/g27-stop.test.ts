@@ -60,6 +60,19 @@ describe('G27 拒绝之后消息放回去', () => {
     expect(putBack(a, a.claim(false), 4, x => x.id === 'drop')).toBe(2)
     expect(a.inbox.nextStep.map((x: any) => x.id)).toEqual(['s1', 's3']); expect(a.inbox.nextTurn).toHaveLength(1)
   })
+  // G37（待办第 41 项）：后台命令在停着时跑完，宿主用一条「通知」单独开一轮。以前被拒后一律放进 next-step，点「继续」不叫醒、预告也不列
+  it('单独开一轮的通知（后台命令跑完）被拒 ⇒ 回 next-turn：预告里有，继续会叫醒；随带的通知照旧不叫醒', async () => {
+    const a = fakeAgent('x'); const store = tmpStore('g37'); const on: Record<string, any> = {}
+    installStopGate({ on: (k: string, f: any) => { on[k] = f }, agents: { get: () => a } }, { stopped: () => true, drop: () => false, warn: () => {}, remember: (g: any) => store.hold(g.id, inboxRows(g)), forget: () => {},
+      ownTurn: (g: any, x: any) => store.held(g.id).some(r => r.id === x.id && r.target === 'next-turn') } as any)
+    const arrive = (x: any, own: boolean) => { a.inbox[own ? 'nextTurn' : 'nextStep'].push(x); on['agent/inbox/inserted']({ agent: a, message: x }) }
+    const reject = async () => expect(await on['agent/pre-step']({ agent: a, step: 1, messages: a.claim(true) }, async () => ({}))).toEqual({ kind: 'reject' })
+    arrive(m('ride', 'notice'), false); expect(inboxRows(a).filter(wakes)).toHaveLength(0)
+    arrive(m('job1', 'notice'), true); await reject(); arrive(m('job2', 'notice'), true); await reject()
+    expect(a.inbox.nextStep.map((x: any) => x.id)).toEqual(['ride']); expect(a.inbox.nextTurn.map((x: any) => x.id)).toEqual(['job1', 'job2'])
+    expect(inboxRows(a).filter(wakes).map(r => r.message.id), '预告列出来').toEqual(['job1', 'job2'])
+    a.log.length = 0; expect(wake(a)).toBe(3); expect(a.log).toEqual(['followup', 'followup'])
+  })
   it('模型调用的短路：只有一个「被中断」的结束', async () => {
     const got: any[] = []; for await (const c of stoppedStream()) got.push(c)
     expect(got).toEqual([{ type: 'finish', reason: { kind: 'aborted', failure: { message: expect.stringContaining('已全部停下'), code: 'ABORTED' } } }])

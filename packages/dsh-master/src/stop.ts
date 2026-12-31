@@ -33,11 +33,12 @@ export const isQuiet = (store: Pick<Store, 'getMeta'>): boolean => !!stoppedInfo
  * 装两道闸。stopped(agent)：这个会话（或它所属的成员）的项目是不是停着；drop：不用放回的消息。
  * 挂在最外层（prepend）：停着的时候别的监听（推前情、归属……）都不用跑。
  */
-export function installStopGate(ctx: any, d: { stopped: (agent: any) => boolean; drop: (m: any) => boolean; midTurn?: (m: any) => boolean; warn: (s: string) => void; remember: (agent: any) => void; forget: (agent: any, id: string) => void; forgetMs?: number }): { reclaim: (agent: any) => number } {
+export function installStopGate(ctx: any, d: { stopped: (agent: any) => boolean; drop: (m: any) => boolean; midTurn?: (m: any) => boolean; ownTurn?: (agent: any, m: any) => boolean; warn: (s: string) => void; remember: (agent: any) => void; forget: (agent: any, id: string) => void; forgetMs?: number }): { reclaim: (agent: any) => number } {
+  const own = (a: any) => (m: any): boolean => d.ownTurn?.(a, m) ?? false
   const claims = new Map<string, any[]>() // 每个会话：从收件箱取走、那一步还没开始的消息（见下面 claimed）
   ctx.on('agent/pre-step', async (p: any, next: () => Promise<any>) => {
     if (!d.stopped(p?.agent)) return next()
-    try { putBack(p.agent, p.messages ?? [], Number(p.step), d.drop, d.midTurn) } catch (e) { d.warn(`停着时放回消息失败：${String(e)}`) }
+    try { putBack(p.agent, p.messages ?? [], Number(p.step), d.drop, d.midTurn, own(p.agent)) } catch (e) { d.warn(`停着时放回消息失败：${String(e)}`) }
     try { d.remember(p.agent) } catch (e) { d.warn(`停着时留底失败：${String(e)}`) }
     return { kind: 'reject' }
   }, { prepend: true })
@@ -68,7 +69,7 @@ export function installStopGate(ctx: any, d: { stopped: (agent: any) => boolean;
   })
   return { reclaim: (agent: any) => {
     const left = (claims.get(String(agent.id)) ?? []).filter((m: any) => !inInbox(agent, m.id)); claims.delete(String(agent.id))
-    const n = putBack(agent, left, 1, d.drop, d.midTurn); if (n) d.remember(agent)
+    const n = putBack(agent, left, 1, d.drop, d.midTurn, own(agent)); if (n) d.remember(agent)
     return n
   } }
 }
@@ -89,13 +90,14 @@ export function rosterOwner(agent: any, inRoster: (id: string) => boolean, agent
  * 把被拒的这一步取走的消息放回收件箱。宿主的取法：全部 next-step，再加最多一条 next-turn（排在最后）。
  * 倒着往前插，顺序不变；drop 说不要的（插件自己的定时保底）不放回。
  * midTurn：插件用插话投的（G32-1），排在最后也仍回 next-step，不然继续时会多开一轮。
+ * ownTurn：本来就单独开一轮的通知（后台命令跑完，宿主标成 notice 但排在 next-turn，G37）⇒ 回 next-turn，不然继续时不叫醒、预告也不列。
  */
-export function putBack(agent: any, messages: any[], step: number, drop: (m: any) => boolean = () => false, midTurn: (m: any) => boolean = () => false): number {
+export function putBack(agent: any, messages: any[], step: number, drop: (m: any) => boolean = () => false, midTurn: (m: any) => boolean = () => false, ownTurn: (m: any) => boolean = () => false): number {
   let n = 0
   messages.forEach((_x, k) => {
     const i = messages.length - 1 - k; const m = messages[i]
     if (drop(m)) return
-    agent.inbox.prepend(step === 1 && i === messages.length - 1 && m?.source?.form !== 'notice' && !midTurn(m) ? 'next-turn' : 'next-step', m); n++
+    agent.inbox.prepend(step === 1 && i === messages.length - 1 && (m?.source?.form !== 'notice' || ownTurn(m)) && !midTurn(m) ? 'next-turn' : 'next-step', m); n++
   })
   return n
 }

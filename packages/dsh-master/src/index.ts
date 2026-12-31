@@ -281,6 +281,8 @@ export function apply(ctx: any, config: Config = {}): void {
   }
   const gate = installStopGate(ctx, { stopped: a => !!stoppedUnitOf(a), warn: s => warn('%s', s),
     midTurn: m => { const id = String(m?.id ?? ''); return id.startsWith(`${SOURCE_KIND}:`) && unitList().some(u => u.store.getDelivery(id.slice(SOURCE_KIND.length + 1))?.mode === 'steer') }, // G32-1
+    // G37：停着时新来的都先留底，留底记着它本来排在哪一格
+    ownTurn: (a, m) => !!stoppedUnitOf(a)?.store.held(String(a.id)).some(r => r.id === String(m?.id) && r.target === 'next-turn'),
     drop: m => isSafetyNetDelivery({ kind: m?.source?.kind, text: textOf(m) }), // 自己的定时保底不留：继续时会重建
     // 只给花名册里的会话留底：子代理是父会话手上的活，DSH 一关它本来就没了
     remember: a => { const u = stoppedUnitOf(a); if (u?.store.getSession(a.id)) u.store.hold(a.id, inboxRows(a)) },

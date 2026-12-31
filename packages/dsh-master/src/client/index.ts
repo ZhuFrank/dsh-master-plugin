@@ -49,11 +49,12 @@ const who = (id: string, master: string) => id === master ? '总管' : id === 'u
 
 // ---------------- 文件预览 ----------------
 const enc = (seg: string) => encodeURIComponent(seg).replace(/%3A/gi, ':')
-/** 照宿主 fileAddressFor：工作区内转相对路径；工作区外的绝对路径原样保留（含开头 /）。 */
+/** 宿主预览的文件地址，一律写绝对路径：DSH 0.4.0 起相对路径打不开（右侧空着、不报错），旧版绝对路径也认（G37）。 */
 export function fileAddress(sessionId: string, cwd: string | undefined, p: string): string {
-  const root = (cwd ?? '').replace(/\/+$/, '')
-  const rel = root && p.startsWith(root + '/') ? p.slice(root.length + 1) : p
-  return `dsh-resource://file/session/${enc(sessionId)}/${rel.split('/').map(enc).join('/')}`
+  const slash = (x: string) => /^([A-Za-z]:|\\\\)/.test(cwd ?? '') || /^([A-Za-z]:|\\\\)/.test(x) ? x.replace(/\\/g, '/') : x // Windows 才换；别的系统上 \ 是合法文件名
+  const f = slash(p), root = slash(cwd ?? '').replace(/\/+$/, '')
+  const abs = !root || f.startsWith('/') || /^[A-Za-z]:\//.test(f) ? f : `${root}/${f.replace(/^(\.\/)+/, '')}`
+  return `dsh-resource://file/session/${enc(sessionId)}/${abs.split('/').map(enc).join('/')}`
 }
 /** 显示时去掉插件消息头（库里的原文不动）。 */
 export function stripHeader(text: string): string {
